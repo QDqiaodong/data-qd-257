@@ -119,6 +119,75 @@ with TemporaryDirectory() as directory:
 
 > 镜像过量的处理：未封存镜像在第 `budget + 1` 次成功提交后，业务写入仍然成功，但该 token 的任何读取/封存调用都抛 `MirrorExpired`；调用 `close_mirror(token)` 释放名额后重新 `begin_mirror`，新基线即包含最新线上值。分片不可用时 `put_batch` 抛 `ShardUnavailable` 并自动回滚已提交分片，调用方修复分片后用相同参数重试即可。完整端到端叙事（含 SQLite 写入拒绝、摘盘协同、重开续读、两份盘组预算对照）见 `mirror_demo.py`。
 
+## 对象池：共享对象回收与写入配额
+
+受管盘组另外提供一套与普通键值分开的对象命名空间，用来承载多版本配置产物：一套产物由不可变对象组成，多个版本可引用同一份正文，对象只存一份。对象正文放在按对象 ID 用同一 rendezvous 规则选出的活动归属片内，每对象一份；根、引用计数与回收元数据放在受管状态库。对象和键值互不影响：`put`/`get`/`put_batch`、提交号、镜像基线与增量仍只处理普通键值，已有库无需搬迁。
+
+- `enable_objects(capacity_bytes)`：启用对象池并返回 `None`。容量是 1–6,553,600,000 字节的整数（不接受布尔值），相同容量重复启用无副作用，容量不同抛 `ValueError`。配额按当前库内全部对象正文的字节总和计，包含尚未挂根、正在回收和暂时读不到的对象；共享对象只占一份。
+- `put_object(value, children=())`：登记至多 64 KiB 的 `bytes` 正文和它引用的 0–4 个已有对象，返回小写 SHA-256 对象 ID（`\x00\x00` + 4 字节大端长度 + 正文 + 1 字节引用数 + 按 ID 排序后各 32 字节引用）。引用用列表或元组传入，元素互不重复、次序无关。相同对象仍在库时重试返回原 ID，不重写正文、不再扣额度。超出字节或 100,000 个对象上限抛 `ObjectCapacityExceeded` 且不登记；目标片不可写抛 `ShardUnavailable` 且不消耗额度。仅引用一时离线的已有对象仍可登记。
+- `set_root(name, object_id)` / `get_root(name)`：发布或改挂 1–64 个 UTF-8 字节的具名根（每组至多 256 个），`object_id=None` 撤根（本来没有也成功）。挂根目标必须是库内现有对象；发布只更新引用计数，不扫描全部对象或遍历依赖链。
+- `get_object(object_id)`：返回 `(value, children)`，`children` 按 ID 排序；未登记的合法 ID 返回 `None`；已登记对象的归属片不可读、身份不符或缺正文抛 `ShardUnavailable`（不得把暂时读不到当成已回收）。
+- `object_stats()`：返回 `{"used_bytes", "capacity_bytes", "objects"}`。上传准入用实际释放的额度，而不是回收计划里的字节。
+
+分批回收 `reclaim_objects(limit)`（`limit` 为 1–64 的整数，不接受布尔值）返回 `{"work": n, "removed": [(object_id, size), ...], "blocked": [object_id, ...], "pending": bool}`。一个工作单位只取一个对象的元数据并做至多 4 个直接出边检查加有界索引查询，读取根目标也从对象计一个单位；每批至多 `limit` 个单位，绝不先全量扫描再截短。每个调用结束时，每个具名根的目标与每个仍登记对象引用的子对象都仍登记；只删除当前根不可达的对象。归属片暂时不可写时把对象记入 `blocked`，其正文仍占额度、其引用的子对象也不会被提前删除；一次失败不挡住无关联对象。只有真正删掉正文并撤销登记后，才在 `removed` 报告 ID 与释放字节，且不重复释放。
+
+给正预算并持续调用时，健康片上可独立回收的对象最终都能删掉，即使另一个分片仍离线；阻塞片恢复后剩余回收继续，直至 `pending=False`。两批之间重新把根挂到仍登记的对象，下一批按新根保护它及依赖，即使此前报告其阻塞。上传、撤根、重新挂根也均只用有界操作，不代替回收做全量扫描。
+
+摘盘与对象池互斥：对象池仍登记任何对象时 `begin_drain` 抛 `ValueError`；摘盘进行中启用或使用对象池（含 `enable_objects`）也抛 `ValueError`。空池不妨碍摘盘，摘盘完成后对象池可继续使用。静态实例（无 `state_path`）调用全部对象接口抛 `ValueError`。所有受管调用串行运行，可在调用之间换实例、重开进程或移走并恢复同一分片文件；结果与配额在重开后仍有效。
+
+### 对象池示例（临时库可运行）
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from shard_map import (ObjectCapacityExceeded, ShardMap,
+                       ShardUnavailable, initialize_node)
+
+with TemporaryDirectory() as directory:
+    root = Path(directory)
+    nodes = {name: root / f"{name}.db" for name in ("east", "west")}
+    for name, path in nodes.items():
+        initialize_node(path, name)
+    router = ShardMap(nodes, state_path=root / "state.db")
+    router.enable_objects(30)                  # 总配额 30 字节
+
+    shared = router.put_object(b"shared")      # 共享 6 字节
+    child = router.put_object(b"leaf")         # 独占 4 字节
+    parent = router.put_object(b"parent", (shared, child))  # 引用两个子对象
+    router.set_root("release", parent)         # 发布一套产物
+
+    try:
+        router.put_object(b"x" * 20)           # 16 + 20 > 30，超配额
+    except ObjectCapacityExceeded:
+        pass                                   # 不登记、不扣额度
+
+    # 下线并回收：先撤根，再小批处理
+    router.set_root("release", None)
+    while True:
+        report = router.reclaim_objects(1)     # 每批至多 1 个工作单位
+        if not report["pending"]:
+            break
+        # report["blocked"] 里的对象在分片恢复后重试
+    print(router.object_stats())               # {'used_bytes': 0, ...}
+
+    # 重试上传：相同正文与引用只占一份配额
+    body = b"config-v2"
+    first = router.put_object(body)
+    assert router.put_object(body) == first
+
+    # 分片离线：读取该片上的对象抛 ShardUnavailable，恢复后按原参数重试即可
+    owner = router.owner(first)
+    nodes[owner].rename(root / f"{owner}.offline")
+    try:
+        router.get_object(first)
+    except ShardUnavailable:
+        pass
+    (root / f"{owner}.offline").rename(nodes[owner])
+    assert router.get_object(first) == (body, ())
+```
+
+完整叙事版（离线时实际删除/阻塞/占用字节、改挂根前后的准入对照、两份盘组）见 `object_demo.py`。
+
 Python 3.9+，仅标准库，无需安装依赖。
 
 ```sh
@@ -126,6 +195,7 @@ python3 -m unittest -v
 python3 demo.py
 python3 drain_demo.py
 python3 mirror_demo.py
+python3 object_demo.py
 ```
 
 演示通过新实例读到 `release-6`，移走该键的归属分片后明确报 `ShardUnavailable`。

@@ -5,6 +5,7 @@ import hashlib
 import json
 import secrets
 import sqlite3
+import struct
 from contextlib import closing, contextmanager
 from pathlib import Path
 
@@ -17,10 +18,21 @@ MAX_BATCH_KEYS = 8
 MAX_PAGE_LIMIT = 64
 MAX_MIRROR_BUDGET = 128
 MAX_BUSINESS_KEYS = 100_000
+MAX_OBJECT_BYTES = 64 * 1024
+MAX_OBJECT_CHILDREN = 4
+MAX_OBJECT_CAPACITY = 6_553_600_000
+MAX_OBJECTS = 100_000
+MAX_OBJECT_ROOTS = 256
+MAX_RECLAIM_BATCH = 64
+_OBJECT_ID_HEX = frozenset("0123456789abcdef")
 _BASELINE_INSERT_CHUNK = 500
 
 
 class ShardUnavailable(RuntimeError):
+    pass
+
+
+class ObjectCapacityExceeded(Exception):
     pass
 
 
@@ -51,6 +63,8 @@ def initialize_node(path, name):
         if _identity(db) != (name,):
             raise ValueError("database belongs to a different node")
         db.execute("CREATE TABLE IF NOT EXISTS entries (key TEXT PRIMARY KEY, value BLOB NOT NULL)")
+        db.execute("CREATE TABLE IF NOT EXISTS object_bodies ("
+                   "object_id TEXT PRIMARY KEY, value BLOB NOT NULL)")
 
 
 class ShardMap:
@@ -99,6 +113,7 @@ class ShardMap:
                 db.execute("INSERT INTO meta(slot, phase, draining_node, scanned, cursor, "
                            "next_revision, key_count) VALUES (1, 'idle', NULL, 0, 0, 0, 0)")
                 self._create_mirror_tables(db)
+                self._create_object_tables(db)
                 db.execute("COMMIT")
                 return
             try:
@@ -112,6 +127,7 @@ class ShardMap:
                     "key_count FROM meta WHERE slot = 1"
                 ).fetchone()
                 db.execute("SELECT key, ver, copied_ver FROM migration LIMIT 0").fetchall()
+                self._create_object_tables(db)
             except sqlite3.OperationalError:
                 # State written by an earlier schema version: upgrade in place.
                 columns = {row[1] for row in db.execute("PRAGMA table_info(meta)").fetchall()}
@@ -122,6 +138,7 @@ class ShardMap:
                     db.execute("ALTER TABLE meta ADD COLUMN "
                                "key_count INTEGER NOT NULL DEFAULT 0")
                 self._create_mirror_tables(db)
+                self._create_object_tables(db)
                 # Legacy state may already hold business data written before the
                 # counter existed: backfill the count from the active shards.
                 phase, draining, _, _, _, _ = db.execute(
@@ -153,6 +170,38 @@ class ShardMap:
         db.execute("CREATE TABLE IF NOT EXISTS mirror_baseline ("
                    "token TEXT NOT NULL, key BLOB NOT NULL, value BLOB NOT NULL, "
                    "PRIMARY KEY(token, key)) WITHOUT ROWID")
+
+    @staticmethod
+    def _create_object_tables(db):
+        db.execute("CREATE TABLE IF NOT EXISTS object_meta ("
+                   "slot INTEGER PRIMARY KEY CHECK(slot = 1), "
+                   "enabled INTEGER NOT NULL DEFAULT 0, "
+                   "capacity_bytes INTEGER NOT NULL DEFAULT 0, "
+                   "used_bytes INTEGER NOT NULL DEFAULT 0, "
+                   "object_count INTEGER NOT NULL DEFAULT 0, "
+                   "reclaim_cursor TEXT NOT NULL DEFAULT '')")
+        db.execute("INSERT OR IGNORE INTO object_meta("
+                   "slot, enabled, capacity_bytes, used_bytes, object_count, "
+                   "reclaim_cursor) VALUES (1, 0, 0, 0, 0, '')")
+        db.execute("CREATE TABLE IF NOT EXISTS objects ("
+                   "object_id TEXT PRIMARY KEY, size INTEGER NOT NULL, "
+                   "children TEXT NOT NULL, owner TEXT NOT NULL, "
+                   "refcount INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID")
+        db.execute("CREATE INDEX IF NOT EXISTS objects_owner ON objects(owner)")
+        # (refcount, object_id) serves the bounded reclaim probe directly:
+        # only rows with no live referrer are ever visited, in id order.
+        db.execute("CREATE INDEX IF NOT EXISTS objects_reclaim "
+                   "ON objects(refcount, object_id)")
+        db.execute("CREATE TABLE IF NOT EXISTS object_roots ("
+                   "name TEXT PRIMARY KEY, object_id TEXT NOT NULL) WITHOUT ROWID")
+
+    def _read_object_meta(self, db):
+        row = db.execute(
+            "SELECT enabled, capacity_bytes, used_bytes, object_count, "
+            "reclaim_cursor FROM object_meta WHERE slot = 1").fetchone()
+        if row is None:
+            raise ValueError("managed state database is not valid")
+        return row
 
     def _read_meta(self, db):
         row = db.execute(
@@ -449,6 +498,10 @@ class ShardMap:
                 if current == node:
                     return None  # idempotent retry
                 raise ValueError("another node is already draining")
+            _, _, _, object_count, _ = self._read_object_meta(db)
+            if object_count > 0:
+                raise ValueError(
+                    "the object pool still holds registered objects")
             self._check_node_identity(node)
             db.execute("BEGIN IMMEDIATE")
             db.execute("UPDATE meta SET phase = 'draining', draining_node = ? WHERE slot = 1",
@@ -708,3 +761,324 @@ class ShardMap:
             state.execute("DELETE FROM mirror_baseline WHERE token = ?", (token,))
             state.execute("DELETE FROM mirrors WHERE token = ?", (token,))
         return None
+
+    # ------------------------------------------------------------ object pool
+
+    @staticmethod
+    def _check_object_id(object_id):
+        if not isinstance(object_id, str) or len(object_id) != 64 \
+                or not set(object_id) <= _OBJECT_ID_HEX:
+            raise ValueError("object_id must be a lowercase SHA-256 hex string")
+
+    @staticmethod
+    def _check_root_name(name):
+        if not isinstance(name, str) or not name:
+            raise ValueError("root name must be a nonempty string")
+        if not (1 <= len(name.encode("utf-8")) <= 64):
+            raise ValueError("root name must be 1 to 64 UTF-8 bytes")
+
+    def _check_children(self, children):
+        if not isinstance(children, (list, tuple)):
+            raise ValueError("children must be a list or tuple of object ids")
+        if len(children) > MAX_OBJECT_CHILDREN:
+            raise ValueError(
+                f"an object may reference at most {MAX_OBJECT_CHILDREN} children")
+        for child in children:
+            self._check_object_id(child)
+        if len(set(children)) != len(children):
+            raise ValueError("children must be distinct")
+        return tuple(children)
+
+    @staticmethod
+    def _object_digest(value, children):
+        digest = hashlib.sha256()
+        digest.update(struct.pack(">I", len(value)))
+        digest.update(value)
+        digest.update(bytes([len(children)]))
+        for child in sorted(children):
+            digest.update(bytes.fromhex(child))
+        return digest.hexdigest()
+
+    def _object_phase(self, state):
+        phase, draining, _, _, _, _ = self._read_meta(state)
+        if phase == "draining":
+            raise ValueError("the object pool is unavailable while a drain is in progress")
+        return phase, draining
+
+    def _require_object_pool(self):
+        """Return the object meta for an enabled, usable pool."""
+        self._require_managed()
+        with self._state_connect() as state:
+            phase, draining = self._object_phase(state)
+            enabled, capacity, used, count, _ = self._read_object_meta(state)
+        if not enabled:
+            raise ValueError("the object pool has not been enabled")
+        return phase, draining, capacity, used, count
+
+    def _object_owner(self, object_id, phase, draining):
+        return self._rendezvous(object_id, self._active_names(phase, draining))
+
+    def enable_objects(self, capacity_bytes):
+        self._require_managed()
+        if isinstance(capacity_bytes, bool) or not isinstance(capacity_bytes, int) \
+                or not (1 <= capacity_bytes <= MAX_OBJECT_CAPACITY):
+            raise ValueError(
+                f"capacity_bytes must be an int between 1 and {MAX_OBJECT_CAPACITY}")
+        with self._state_connect() as state:
+            self._object_phase(state)
+            enabled, capacity, _, _, _ = self._read_object_meta(state)
+            if enabled:
+                if capacity != capacity_bytes:
+                    raise ValueError(
+                        "the object pool is already enabled with a different capacity")
+                return None
+            state.execute("BEGIN IMMEDIATE")
+            try:
+                state.execute(
+                    "UPDATE object_meta SET enabled = 1, capacity_bytes = ? "
+                    "WHERE slot = 1", (capacity_bytes,))
+                state.execute("COMMIT")
+            except BaseException:
+                state.execute("ROLLBACK")
+                raise
+        return None
+
+    def put_object(self, value, children=()):
+        self._require_managed()
+        if not isinstance(value, bytes):
+            raise ValueError("object value must be bytes")
+        if len(value) > MAX_OBJECT_BYTES:
+            raise ValueError(f"an object body must be at most {MAX_OBJECT_BYTES} bytes")
+        children = self._check_children(children)
+        object_id = self._object_digest(value, children)
+        encoded_children = json.dumps(sorted(children), separators=(",", ":"))
+
+        with self._state_connect() as state:
+            phase, draining = self._object_phase(state)
+            enabled, capacity, used, count, _ = self._read_object_meta(state)
+            if not enabled:
+                raise ValueError("the object pool has not been enabled")
+            # A retry of an object still in the pool is a no-op: no body rewrite
+            # and no additional quota is consumed.
+            if state.execute("SELECT 1 FROM objects WHERE object_id = ?",
+                             (object_id,)).fetchone() is not None:
+                return object_id
+            for child in children:
+                if state.execute("SELECT 1 FROM objects WHERE object_id = ?",
+                                 (child,)).fetchone() is None:
+                    raise ValueError(f"unknown child object {child!r}")
+            if count + 1 > MAX_OBJECTS:
+                raise ObjectCapacityExceeded(
+                    f"a group holds at most {MAX_OBJECTS} objects")
+            if used + len(value) > capacity:
+                raise ObjectCapacityExceeded("the object pool is out of capacity")
+            owner = self._object_owner(object_id, phase, draining)
+
+            state.execute("BEGIN IMMEDIATE")
+            try:
+                # Write the body first: a shard that refuses the write consumes
+                # no quota and registers nothing.
+                with self._open(owner) as shard:
+                    # A shard file that predates the object pool has no body
+                    # table yet; create it lazily so no data migration is
+                    # needed.
+                    shard.execute("CREATE TABLE IF NOT EXISTS object_bodies ("
+                                  "object_id TEXT PRIMARY KEY, value BLOB NOT NULL)")
+                    shard.execute(
+                        "INSERT OR IGNORE INTO object_bodies(object_id, value) "
+                        "VALUES (?, ?)", (object_id, value))
+                state.execute(
+                    "INSERT INTO objects(object_id, size, children, owner, refcount) "
+                    "VALUES (?, ?, ?, ?, 0)", (object_id, len(value),
+                                               encoded_children, owner))
+                for child in children:
+                    state.execute(
+                        "UPDATE objects SET refcount = refcount + 1 WHERE object_id = ?",
+                        (child,))
+                state.execute(
+                    "UPDATE object_meta SET used_bytes = used_bytes + ?, "
+                    "object_count = object_count + 1 WHERE slot = 1", (len(value),))
+                state.execute("COMMIT")
+            except BaseException:
+                try:
+                    state.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                # A registered-row failure must not leave a stray body behind.
+                try:
+                    with self._open(owner) as shard:
+                        shard.execute(
+                            "DELETE FROM object_bodies WHERE object_id = ?",
+                            (object_id,))
+                except (sqlite3.Error, ShardUnavailable):
+                    pass
+                raise
+        return object_id
+
+    def set_root(self, name, object_id):
+        self._require_managed()
+        self._check_root_name(name)
+        if object_id is not None:
+            self._check_object_id(object_id)
+        with self._state_connect() as state:
+            self._object_phase(state)
+            enabled, _, _, _, _ = self._read_object_meta(state)
+            if not enabled:
+                raise ValueError("the object pool has not been enabled")
+            state.execute("BEGIN IMMEDIATE")
+            try:
+                current = state.execute(
+                    "SELECT object_id FROM object_roots WHERE name = ?",
+                    (name,)).fetchone()
+                if object_id is None:
+                    if current is not None:
+                        state.execute("DELETE FROM object_roots WHERE name = ?", (name,))
+                        state.execute(
+                            "UPDATE objects SET refcount = refcount - 1 "
+                            "WHERE object_id = ?", (current[0],))
+                    state.execute("COMMIT")
+                    return None
+                if state.execute("SELECT 1 FROM objects WHERE object_id = ?",
+                                 (object_id,)).fetchone() is None:
+                    raise ValueError("root target is not a registered object")
+                if current is None:
+                    count = state.execute(
+                        "SELECT COUNT(*) FROM object_roots").fetchone()[0]
+                    if count >= MAX_OBJECT_ROOTS:
+                        raise ValueError(
+                            f"a group holds at most {MAX_OBJECT_ROOTS} named roots")
+                    state.execute(
+                        "INSERT INTO object_roots(name, object_id) VALUES (?, ?)",
+                        (name, object_id))
+                    state.execute(
+                        "UPDATE objects SET refcount = refcount + 1 WHERE object_id = ?",
+                        (object_id,))
+                elif current[0] != object_id:
+                    state.execute(
+                        "UPDATE object_roots SET object_id = ? WHERE name = ?",
+                        (object_id, name))
+                    state.execute(
+                        "UPDATE objects SET refcount = refcount - 1 WHERE object_id = ?",
+                        (current[0],))
+                    state.execute(
+                        "UPDATE objects SET refcount = refcount + 1 WHERE object_id = ?",
+                        (object_id,))
+                state.execute("COMMIT")
+            except BaseException:
+                try:
+                    state.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
+        return None
+
+    def get_root(self, name):
+        self._require_managed()
+        self._check_root_name(name)
+        self._require_object_pool()
+        with self._state_connect() as state:
+            row = state.execute(
+                "SELECT object_id FROM object_roots WHERE name = ?", (name,)).fetchone()
+        return None if row is None else row[0]
+
+    def get_object(self, object_id):
+        self._require_managed()
+        self._check_object_id(object_id)
+        phase, draining, _, _, _ = self._require_object_pool()
+        with self._state_connect() as state:
+            row = state.execute(
+                "SELECT owner, children FROM objects WHERE object_id = ?",
+                (object_id,)).fetchone()
+        if row is None:
+            return None
+        owner, encoded_children = row
+        with self._open(owner) as shard:
+            body = shard.execute(
+                "SELECT value FROM object_bodies WHERE object_id = ?",
+                (object_id,)).fetchone()
+        if body is None:
+            raise ShardUnavailable(
+                f"registered object {object_id!r} has no body on shard {owner!r}")
+        return body[0], tuple(json.loads(encoded_children))
+
+    def object_stats(self):
+        self._require_managed()
+        _, _, capacity, used, count = self._require_object_pool()
+        return {"used_bytes": used, "capacity_bytes": capacity, "objects": count}
+
+    def reclaim_objects(self, limit):
+        self._require_managed()
+        if isinstance(limit, bool) or not isinstance(limit, int) \
+                or not (1 <= limit <= MAX_RECLAIM_BATCH):
+            raise ValueError(
+                f"limit must be an int between 1 and {MAX_RECLAIM_BATCH}")
+        with self._state_connect() as state:
+            phase, draining = self._object_phase(state)
+            enabled, _, _, _, cursor = self._read_object_meta(state)
+            if not enabled:
+                raise ValueError("the object pool has not been enabled")
+
+        removed = []
+        blocked = []
+        work = 0
+        with self._state_connect() as state:
+            # Bounded index probes only: at most ``limit`` candidate metadata
+            # rows are ever pulled, never a full sweep of objects or roots.
+            rows = state.execute(
+                "SELECT object_id, size, children, owner FROM objects "
+                "WHERE refcount = 0 AND object_id > ? ORDER BY object_id LIMIT ?",
+                (cursor, limit)).fetchall()
+            if len(rows) < limit:
+                rows.extend(state.execute(
+                    "SELECT object_id, size, children, owner FROM objects "
+                    "WHERE refcount = 0 AND object_id <= ? ORDER BY object_id LIMIT ?",
+                    (cursor, limit - len(rows))).fetchall())
+
+            for object_id, size, encoded_children, owner in rows:
+                work += 1  # one metadata row plus at most four direct checks
+                children = tuple(json.loads(encoded_children))
+                try:
+                    with self._open(owner) as shard:
+                        shard.execute(
+                            "DELETE FROM object_bodies WHERE object_id = ?",
+                            (object_id,))
+                except ShardUnavailable:
+                    blocked.append(object_id)
+                    continue
+                state.execute("BEGIN IMMEDIATE")
+                try:
+                    # Re-check under the write lock: the row may already have
+                    # been swept as a child in this same batch.
+                    present = state.execute(
+                        "SELECT size FROM objects WHERE object_id = ?",
+                        (object_id,)).fetchone()
+                    if present is None:
+                        state.execute("COMMIT")
+                        continue  # already unregistered; never report twice
+                    state.execute("DELETE FROM objects WHERE object_id = ?",
+                                  (object_id,))
+                    for child in children:
+                        state.execute(
+                            "UPDATE objects SET refcount = refcount - 1 "
+                            "WHERE object_id = ?", (child,))
+                    state.execute(
+                        "UPDATE object_meta SET used_bytes = used_bytes - ?, "
+                        "object_count = object_count - 1 WHERE slot = 1",
+                        (present[0],))
+                    state.execute("COMMIT")
+                except BaseException:
+                    try:
+                        state.execute("ROLLBACK")
+                    except sqlite3.Error:
+                        pass
+                    raise
+                removed.append((object_id, present[0]))
+
+            last = rows[-1][0] if rows else cursor
+            state.execute("UPDATE object_meta SET reclaim_cursor = ? WHERE slot = 1",
+                          (last,))
+            pending = state.execute(
+                "SELECT 1 FROM objects WHERE refcount = 0 LIMIT 1").fetchone() is not None
+        return {"work": work, "removed": removed, "blocked": blocked,
+                "pending": pending}
+
