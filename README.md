@@ -188,6 +188,80 @@ with TemporaryDirectory() as directory:
 
 完整叙事版（离线时实际删除/阻塞/占用字节、改挂根前后的准入对照、两份盘组）见 `object_demo.py`。
 
+## 单分片故障保护（条带）
+
+受管盘组可以把恰好三个普通键登记为一个保护条带：三个键必须已经存在、分别归属三个不同的活动节点。登记后业务字节仍只存于原归属片，受管状态库的 `stripe_` 前缀新表额外保存一份逐字节异或校验和与各成员的长度、SHA-256 摘要；任一分片暂时离线或盘上字节损坏时，读取方仍能用另外两片已验证原值恢复出最后一次成功提交的确切字节。登记与撤销都不是业务提交，不产生提交号。
+
+- `protect_stripe(stripe_id, keys, width)`：登记条带并返回 `None`。`stripe_id` 为 1–64 个 UTF-8 字节的非空字符串；`keys` 用列表或元组传入恰好三个不同的普通键（顺序无关，各不超 256 个 UTF-8 字节）；`width` 为 1–65,536 的整数（不接受布尔值），是每个成员以后可写入的最大字节长度，空字节有效。登记时各归属片须可读且身份正确，三个原值都不得超过 `width`。同 ID、同成员集合、同 `width` 的重试无副作用且不再访问分片；同 ID 不同定义、成员重叠（一个键至多属于一个条带）、成员不在三个不同的活动节点、健康分片缺成员键、超过 1,024 个条带上限或参数非法均抛 `ValueError`；登记时分片读不了或身份有误抛 `ShardUnavailable`，失败不留任何成员关系。
+- `drop_stripe(stripe_id)`：仅在三个原归属片都能直接读出最后一次提交的正确值时撤销并清理保护记录，返回 `None`；未知的合法 ID 返回 `None`；片不可读、身份不符、键缺失或值不正确抛 `ShardUnavailable` 且保护保留。静态实例调用这两个接口抛 `ValueError`。
+- 空间核算：所有 `stripe_` 记录列值大小（`length(CAST(value AS BLOB))`，NULL 计 0）之和在每次调用结束时不超过 `sum(2 * width + 2048)`（对当前已登记条带求和）；SQLite 页开销与事务临时文件不计。
+- 读取：受管 `get` 对受保护键只交付可验证为最后一次成功提交的字节；原片正确直接返回，原片不可读、身份有误、键缺失或字节不正确时用另外两片加校验和恢复（复核长度与摘要，不改变提交号，重开进程或换一片离线同样成立）；无法给出可信结果时抛 `StripeUnrecoverable`（`ShardUnavailable` 的子类）。健康的受保护键在另外两个成员都坏时仍可读；未保护键语义不变。
+- 发布：`put`/`put_batch` 沿用原签名、返回值与提交规则。受保护预期键按同一逻辑值比较——原片暂时读不到不等于不存在，可恢复就能作条件；待更新键的原归属片必须可写、身份正确，离线成员即使能恢复也不能改写到别处。被写入条带在改动前已有两个或三个无法验证的成员、或任一受保护预期键不可恢复时抛 `StripeUnrecoverable`（禁止用一次成功写入掩盖第二个坏成员）；已有一个可恢复的坏成员且更新目标可写时允许条件发布。受保护键的新值超过 `width` 抛 `ValueError`。每次成功提交的原分片字节、保护记录与镜像可见提交在同一状态库事务中推进；任何一片或提交记录被拒绝都抛 `ShardUnavailable` 并整体回到失败前状态。
+- 镜像：开始镜像仍要求所有活动分片可读且身份正确；分片可访问但受保护成员缺失或字节损坏时，新基线写入恢复出的正确值；有成员不可恢复时拒绝打开且不占名额。已打开的镜像仍按原基础版本与成功提交交付。
+- 摘盘互斥：摘盘进行中不能登记条带，存在保护条带时不能开始摘盘（均抛 `ValueError`）；条带全部撤销后可照常摘盘，也可以在摘盘完成后的活动拓扑上重新登记。
+
+### 条带保护最小用例（临时库可运行）
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from shard_map import (BatchConflict, ShardMap, ShardUnavailable,
+                       StripeUnrecoverable, initialize_node)
+
+def key_on(router, node):
+    index = 0
+    while True:
+        key = f"cfg/{node}/{index}"
+        if router.owner(key) == node:
+            return key
+        index += 1
+
+with TemporaryDirectory() as directory:
+    root = Path(directory)
+    nodes = {name: root / f"{name}.db" for name in ("east", "west", "north")}
+    for name, path in nodes.items():
+        initialize_node(path, name)
+    router = ShardMap(nodes, state_path=root / "state.db")
+
+    # 三个成员键分别落在三个活动节点上，各写 4096 字节初值并登记条带
+    keys = {name: key_on(router, name) for name in nodes}
+    initial = {name: (name.encode() * 4096)[:4096] for name in nodes}
+    for name, key in keys.items():
+        router.put(key, initial[name])             # 各 4096 字节
+    router.protect_stripe("cfg", list(keys.values()), 4096)
+
+    # 降级发布：east 离线，仍可用恢复出的原值作预期，改写健康的 west 成员
+    nodes["east"].rename(root / "east.offline")
+    east_key, west_key, north_key = keys["east"], keys["west"], keys["north"]
+    rev = router.put_batch({east_key: initial["east"]}, {west_key: b"w2" * 2048})
+    assert router.get(east_key) == initial["east"]  # 从 west/north 恢复
+    try:
+        router.put_batch({east_key: None}, {west_key: b"x"})
+    except BatchConflict:
+        ...  # 逻辑值仍在：暂时读不到原文件不等于不存在
+
+    # 双成员故障：west 也离线后，坏成员读取与条带写入都抛 StripeUnrecoverable，
+    # 但健康的 north 成员仍可读
+    nodes["west"].rename(root / "west.offline")
+    for call in (lambda: router.get(east_key), lambda: router.put(north_key, b"n2")):
+        try:
+            call()
+        except StripeUnrecoverable:
+            pass
+    assert router.get(north_key) == initial["north"]
+
+    # 安全撤销：先恢复分片文件，三片都能直接读出正确值后才允许 drop
+    (root / "east.offline").rename(nodes["east"])
+    (root / "west.offline").rename(nodes["west"])
+    router.drop_stripe("cfg")
+    router.begin_drain("north")                    # 撤销后恢复计划内摘盘能力
+    while router.drain_step(64):
+        pass
+    print(router.finish_drain())                   # ('east', 'west')
+```
+
+完整叙事版（健康/故障对照、状态库拒绝提交、换片离线、双成员故障与占用核算）见 `stripe_demo.py`。
+
 Python 3.9+，仅标准库，无需安装依赖。
 
 ```sh
@@ -196,6 +270,7 @@ python3 demo.py
 python3 drain_demo.py
 python3 mirror_demo.py
 python3 object_demo.py
+python3 stripe_demo.py
 ```
 
 演示通过新实例读到 `release-6`，移走该键的归属分片后明确报 `ShardUnavailable`。

@@ -24,12 +24,20 @@ MAX_OBJECT_CAPACITY = 6_553_600_000
 MAX_OBJECTS = 100_000
 MAX_OBJECT_ROOTS = 256
 MAX_RECLAIM_BATCH = 64
+MAX_STRIPES = 1_024
+MAX_STRIPE_WIDTH = 65_536
+MAX_STRIPE_ID_BYTES = 64
+_STRIPE_MEMBERS = 3
 _OBJECT_ID_HEX = frozenset("0123456789abcdef")
 _BASELINE_INSERT_CHUNK = 500
 
 
 class ShardUnavailable(RuntimeError):
     pass
+
+
+class StripeUnrecoverable(ShardUnavailable):
+    """A protected key cannot be served from verifiable bytes right now."""
 
 
 class ObjectCapacityExceeded(Exception):
@@ -114,6 +122,7 @@ class ShardMap:
                            "next_revision, key_count) VALUES (1, 'idle', NULL, 0, 0, 0, 0)")
                 self._create_mirror_tables(db)
                 self._create_object_tables(db)
+                self._create_stripe_tables(db)
                 db.execute("COMMIT")
                 return
             try:
@@ -128,6 +137,7 @@ class ShardMap:
                 ).fetchone()
                 db.execute("SELECT key, ver, copied_ver FROM migration LIMIT 0").fetchall()
                 self._create_object_tables(db)
+                self._create_stripe_tables(db)
             except sqlite3.OperationalError:
                 # State written by an earlier schema version: upgrade in place.
                 columns = {row[1] for row in db.execute("PRAGMA table_info(meta)").fetchall()}
@@ -139,6 +149,7 @@ class ShardMap:
                                "key_count INTEGER NOT NULL DEFAULT 0")
                 self._create_mirror_tables(db)
                 self._create_object_tables(db)
+                self._create_stripe_tables(db)
                 # Legacy state may already hold business data written before the
                 # counter existed: backfill the count from the active shards.
                 phase, draining, _, _, _, _ = db.execute(
@@ -170,6 +181,17 @@ class ShardMap:
         db.execute("CREATE TABLE IF NOT EXISTS mirror_baseline ("
                    "token TEXT NOT NULL, key BLOB NOT NULL, value BLOB NOT NULL, "
                    "PRIMARY KEY(token, key)) WITHOUT ROWID")
+
+    @staticmethod
+    def _create_stripe_tables(db):
+        # Protection records live only in these ``stripe_`` tables so the
+        # deployer can account their payload against the per-stripe budget.
+        db.execute("CREATE TABLE IF NOT EXISTS stripe_meta ("
+                   "stripe_id TEXT PRIMARY KEY, width INTEGER NOT NULL, "
+                   "parity BLOB NOT NULL)")
+        db.execute("CREATE TABLE IF NOT EXISTS stripe_members ("
+                   "key TEXT PRIMARY KEY, stripe_id TEXT NOT NULL, "
+                   "value_length INTEGER NOT NULL, digest BLOB NOT NULL)")
 
     @staticmethod
     def _create_object_tables(db):
@@ -330,50 +352,98 @@ class ShardMap:
 
         Returns ``(revision, {key: owner})``.  Read failures are reported before
         any write; a failure after the first shard commit is rolled back from the
-        captured preimages so no half batch can remain visible.
+        captured preimages so no half batch can remain visible.  Protected keys
+        are checked against their logical (verified or parity-recovered) value,
+        and the stripe parity records move to the post-commit values in the
+        same state transaction as the visible commit record.
         """
         with self._state_connect() as state:
             phase, draining, _, _, _, key_count = self._read_meta(state)
+            stripes = self._load_involved_stripes(state, set(updates) | set(expected))
         names = self._active_names(phase, draining)
         switched = phase == "switched"
+        member_of = {key: sid for sid, stripe in stripes.items()
+                     for key in stripe["members"]}
+        # New values for protected keys must fit the stripe width; this is
+        # parameter validation and runs before any shard is touched.
+        for key, value in updates.items():
+            sid = member_of.get(key)
+            if sid is not None and len(value) > stripes[sid]["width"]:
+                raise ValueError(
+                    f"value for {key!r} exceeds stripe width "
+                    f"{stripes[sid]['width']}")
+        touched = {member_of[key] for key in updates if key in member_of}
+
         owners = {key: self._rendezvous(key, names)
                   for key in set(updates) | set(expected)}
-        involved = sorted(set(owners.values()))
+        for stripe in stripes.values():
+            for key in stripe["members"]:
+                owners.setdefault(key, self._rendezvous(key, names))
+        update_owners = {key: owners[key] for key in updates}
+        # Shards needed by the batch itself must be reachable; stripe member
+        # shards are opened best-effort, since one broken member per stripe
+        # is tolerated (and recovered) as long as the stripe stays sound.
+        strict = {owners[key] for key in updates}
+        strict.update(owners[key] for key in expected if key not in member_of)
+        tolerant = {owners[key] for key in member_of} - strict
 
         connections = {}
         try:
-            for owner in involved:  # open failures: nothing begun yet
+            for owner in sorted(strict):  # open failures: nothing begun yet
                 connections[owner] = self._connect_shard(owner)
+            for owner in sorted(tolerant):
+                try:
+                    connections[owner] = self._connect_shard(owner)
+                except ShardUnavailable:
+                    pass  # broken shard: its members are resolved below
             begun = []
             committed = []
             preimages = {}
+            rows = {}
             try:
-                for owner in involved:
+                for owner in sorted(connections):
                     db = connections[owner]
                     db.execute("BEGIN IMMEDIATE")
                     begun.append(owner)
                     keys_here = [key for key, key_owner in owners.items()
                                  if key_owner == owner]
                     marks = ",".join("?" for _ in keys_here)
-                    rows = dict(db.execute(
-                        f"SELECT key, value FROM entries WHERE key IN ({marks})",
-                        keys_here).fetchall())
+                    for key, value in db.execute(
+                            f"SELECT key, value FROM entries WHERE key IN ({marks})",
+                            keys_here):
+                        rows[key] = value
                     for key in keys_here:
                         if key in updates:
-                            preimages[key] = rows.get(key)  # None == absent (NOT NULL values)
-                        if key in expected:
-                            wanted = expected[key]
-                            actual = rows.get(key)
-                            if wanted is None:
-                                if key in rows:
-                                    raise BatchConflict(
-                                        f"expected {key!r} to be absent")
-                            elif actual != wanted:
-                                raise BatchConflict(
-                                    f"expected value for {key!r} does not match")
+                            # None == absent (NOT NULL values)
+                            preimages[key] = rows.get(key)
+                # Recoverability is settled before any conflict is reported:
+                # a written stripe may have at most one unverifiable member,
+                # and every protected expectation must resolve to its logical
+                # value (a shard being offline is not the key being absent).
+                for sid in touched:
+                    self._resolve_stripe(stripes[sid], rows)
+                actual = {}
+                for key in expected:
+                    sid = member_of.get(key)
+                    if sid is None:
+                        actual[key] = rows.get(key)
+                    elif sid in touched:
+                        actual[key] = stripes[sid]["current"][key]
+                    else:
+                        actual[key] = self._resolve_member(stripes[sid], key, rows)
+                for key, wanted in expected.items():
+                    if wanted is None:
+                        if actual[key] is not None:
+                            raise BatchConflict(
+                                f"expected {key!r} to be absent")
+                        continue
+                    if actual[key] != wanted:
+                        raise BatchConflict(
+                            f"expected value for {key!r} does not match")
                 # Cap distinct logical keys before applying anything; preimages
                 # tell which update keys are genuinely new in this commit.
-                new_key_count = sum(1 for value in preimages.values() if value is None)
+                new_key_count = sum(1 for value in preimages.values()
+                                    if value is None)
                 if key_count + new_key_count > MAX_BUSINESS_KEYS:
                     raise ValueError(
                         f"a managed group holds at most {MAX_BUSINESS_KEYS} "
@@ -381,10 +451,10 @@ class ShardMap:
                 # All expectations verified against the same topology snapshot:
                 # apply the writes while every involved shard is locked.
                 try:
-                    for owner in involved:
+                    for owner in sorted(connections):
                         db = connections[owner]
                         for key, value in updates.items():
-                            if owners[key] == owner:
+                            if update_owners[key] == owner:
                                 db.execute(
                                     "INSERT INTO entries VALUES (?, ?) "
                                     "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -392,7 +462,7 @@ class ShardMap:
                 except sqlite3.Error as error:
                     raise ShardUnavailable(
                         f"a shard refused the batch write: {error}") from error
-                for owner in involved:
+                for owner in sorted(connections):
                     try:
                         connections[owner].execute("COMMIT")
                     except sqlite3.Error as error:
@@ -401,7 +471,7 @@ class ShardMap:
                         except sqlite3.Error:
                             pass
                         # Earlier shards already committed: restore their preimages.
-                        self._compensate(owners, preimages, committed)
+                        self._compensate(update_owners, preimages, committed)
                         raise ShardUnavailable(
                             f"shard {owner!r} refused the commit: {error}") from error
                     committed.append(owner)
@@ -435,9 +505,27 @@ class ShardMap:
                     "UPDATE meta SET next_revision = ?, key_count = key_count + ? "
                     "WHERE slot = 1",
                     (revision + 1, new_key_count))
+                # Protection records advance to the post-commit values in the
+                # same transaction as the visible commit record, so a refused
+                # commit never leaks a new value into recovery reads.
+                for sid in touched:
+                    stripe = stripes[sid]
+                    parity = self._stripe_parity(
+                        (updates.get(key, stripe["current"][key])
+                         for key in stripe["members"]), stripe["width"])
+                    state.execute(
+                        "UPDATE stripe_meta SET parity = ? WHERE stripe_id = ?",
+                        (parity, sid))
+                    for key in stripe["members"]:
+                        if key in updates:
+                            value = updates[key]
+                            state.execute(
+                                "UPDATE stripe_members SET value_length = ?, "
+                                "digest = ? WHERE key = ?",
+                                (len(value), hashlib.sha256(value).digest(), key))
                 if not switched and draining is not None:
                     for key in updates:
-                        if owners[key] == draining:
+                        if update_owners[key] == draining:
                             state.execute(
                                 "INSERT INTO migration(key, ver, copied_ver) "
                                 "VALUES (?, 1, 0) "
@@ -453,9 +541,9 @@ class ShardMap:
                             "UPDATE mirrors SET expired = 1 WHERE token = ?", (token,))
                 state.execute("COMMIT")
         except sqlite3.Error as error:
-            self._compensate(owners, preimages, involved)
+            self._compensate(update_owners, preimages, tuple(connections))
             raise ShardUnavailable(f"managed state is unavailable: {error}") from error
-        return revision, {key: owners[key] for key in updates}
+        return revision, update_owners
 
     # -------------------------------------------------------------------- K/V
 
@@ -474,15 +562,298 @@ class ShardMap:
 
     def get(self, key):
         self._check_key(key)
+        stripe = None
         if self._managed:
             with self._state_connect() as state:
                 phase, draining, _, _, _, _ = self._read_meta(state)
-            owner = self._rendezvous(key, self._active_names(phase, draining))
+                stripe = self._load_stripe_for_key(state, key)
+            names = self._active_names(phase, draining)
+            owner = self._rendezvous(key, names)
         else:
             owner = self._rendezvous(key, tuple(self._nodes))
-        with self._open(owner) as db:
-            row = db.execute("SELECT value FROM entries WHERE key = ?", (key,)).fetchone()
-        return None if row is None else row[0]
+        if stripe is None:
+            with self._open(owner) as db:
+                row = db.execute("SELECT value FROM entries WHERE key = ?", (key,)).fetchone()
+            return None if row is None else row[0]
+        # Protected key: only bytes verifiable as the last successful commit
+        # may be delivered; otherwise recover from the other two members.
+        mlen, mdigest = stripe["members"][key]
+        value = self._read_verified_member(owner, key, mlen, mdigest)
+        if value is not None:
+            return value
+        return self._recover_member(stripe, key, names)
+
+    # ------------------------------------------------------ stripe protection
+
+    @staticmethod
+    def _pad_value(value, width):
+        if len(value) >= width:
+            return value
+        return value + b"\x00" * (width - len(value))
+
+    @staticmethod
+    def _xor_bytes(left, right):
+        return (int.from_bytes(left, "big") ^ int.from_bytes(right, "big")
+                ).to_bytes(len(left), "big")
+
+    @classmethod
+    def _stripe_parity(cls, values, width):
+        parity = bytes(width)
+        for value in values:
+            parity = cls._xor_bytes(parity, cls._pad_value(value, width))
+        return parity
+
+    @staticmethod
+    def _check_stripe_id(stripe_id):
+        if not isinstance(stripe_id, str) or not stripe_id:
+            raise ValueError("stripe_id must be a nonempty string")
+        if len(stripe_id.encode("utf-8")) > MAX_STRIPE_ID_BYTES:
+            raise ValueError(
+                f"stripe_id must be at most {MAX_STRIPE_ID_BYTES} UTF-8 bytes")
+
+    def _load_stripe_for_key(self, state, key):
+        row = state.execute(
+            "SELECT stripe_id FROM stripe_members WHERE key = ?", (key,)).fetchone()
+        if row is None:
+            return None
+        return self._load_stripes(state, (row[0],)).get(row[0])
+
+    @staticmethod
+    def _load_stripes(state, stripe_ids):
+        marks = ",".join("?" for _ in stripe_ids)
+        stripes = {}
+        for sid, width, parity in state.execute(
+                f"SELECT stripe_id, width, parity FROM stripe_meta "
+                f"WHERE stripe_id IN ({marks})", tuple(stripe_ids)):
+            stripes[sid] = {"width": width, "parity": parity, "members": {}}
+        for key, sid, mlen, mdigest in state.execute(
+                f"SELECT key, stripe_id, value_length, digest FROM stripe_members "
+                f"WHERE stripe_id IN ({marks})", tuple(stripe_ids)):
+            stripes[sid]["members"][key] = (mlen, mdigest)
+        return stripes
+
+    def _load_involved_stripes(self, state, keys):
+        """Full stripe records for stripes containing any of ``keys``."""
+        if not keys:
+            return {}
+        marks = ",".join("?" for _ in keys)
+        involved = sorted({row[0] for row in state.execute(
+            f"SELECT stripe_id FROM stripe_members WHERE key IN ({marks})",
+            tuple(keys))})
+        if not involved:
+            return {}
+        return self._load_stripes(state, involved)
+
+    def _read_verified_member(self, owner, key, mlen, mdigest):
+        """On-disk bytes of a member when they match the recorded digest.
+
+        Any deviation — shard unreadable, wrong identity, missing key or
+        corrupted bytes — is reported as ``None`` so the caller can recover.
+        """
+        try:
+            with self._open(owner) as db:
+                row = db.execute(
+                    "SELECT value FROM entries WHERE key = ?", (key,)).fetchone()
+        except ShardUnavailable:
+            return None
+        if row is None:
+            return None
+        value = row[0]
+        if len(value) != mlen or hashlib.sha256(value).digest() != mdigest:
+            return None
+        return value
+
+    def _recovered_value(self, stripe, key, current):
+        """Rebuild a member value from the parity record and the other members."""
+        width = stripe["width"]
+        recovered = stripe["parity"]
+        for value in current.values():
+            recovered = self._xor_bytes(recovered, self._pad_value(value, width))
+        mlen, mdigest = stripe["members"][key]
+        value = recovered[:mlen]
+        if len(current) != len(stripe["members"]) - 1 \
+                or hashlib.sha256(value).digest() != mdigest:
+            raise StripeUnrecoverable(
+                f"protected key {key!r} is unrecoverable")
+        return value
+
+    def _recover_member(self, stripe, key, names):
+        """Recover one member from its two verified stripe mates."""
+        current = {}
+        for other, (olen, odigest) in stripe["members"].items():
+            if other == key:
+                continue
+            value = self._read_verified_member(
+                self._rendezvous(other, names), other, olen, odigest)
+            if value is None:
+                raise StripeUnrecoverable(
+                    f"protected key {key!r} is unrecoverable: "
+                    f"member {other!r} is not verifiable")
+            current[other] = value
+        return self._recovered_value(stripe, key, current)
+
+    def _resolve_stripe(self, stripe, rows):
+        """Pin down every member value of a stripe being written.
+
+        At most one member may be unverifiable, and it must be recoverable
+        from the parity record plus the two verified members; anything worse
+        raises ``StripeUnrecoverable`` so one successful write can never
+        mask a second broken member.
+        """
+        current = {}
+        broken = []
+        for key, (mlen, mdigest) in stripe["members"].items():
+            value = rows.get(key)
+            if value is not None and len(value) == mlen \
+                    and hashlib.sha256(value).digest() == mdigest:
+                current[key] = value
+            else:
+                broken.append(key)
+        if len(broken) > 1:
+            raise StripeUnrecoverable(
+                f"a written stripe has {len(broken)} unverifiable members")
+        if broken:
+            current[broken[0]] = self._recovered_value(stripe, broken[0], current)
+        stripe["current"] = current
+
+    def _resolve_member(self, stripe, key, rows):
+        """Logical value of one protected expectation: verified on-disk bytes,
+        or a parity recovery when its own shard cannot serve them."""
+        mlen, mdigest = stripe["members"][key]
+        value = rows.get(key)
+        if value is not None and len(value) == mlen \
+                and hashlib.sha256(value).digest() == mdigest:
+            return value
+        current = {}
+        for other, (olen, odigest) in stripe["members"].items():
+            if other == key:
+                continue
+            other_value = rows.get(other)
+            if other_value is None or len(other_value) != olen \
+                    or hashlib.sha256(other_value).digest() != odigest:
+                raise StripeUnrecoverable(
+                    f"protected key {key!r} is unrecoverable")
+            current[other] = other_value
+        return self._recovered_value(stripe, key, current)
+
+    def protect_stripe(self, stripe_id, keys, width):
+        """Register parity protection for three keys on three active nodes.
+
+        Registration is not a business commit.  A retry with the same id,
+        member set and width is a no-op and does not touch any shard.
+        """
+        self._require_managed()
+        self._check_stripe_id(stripe_id)
+        if not isinstance(keys, (list, tuple)):
+            raise ValueError("keys must be a list or tuple of three member keys")
+        if len(keys) != _STRIPE_MEMBERS:
+            raise ValueError("a stripe needs exactly three member keys")
+        for key in keys:
+            self._check_key(key)
+        if len(set(keys)) != _STRIPE_MEMBERS:
+            raise ValueError("stripe member keys must be distinct")
+        if isinstance(width, bool) or not isinstance(width, int) \
+                or not (1 <= width <= MAX_STRIPE_WIDTH):
+            raise ValueError(
+                f"width must be an int between 1 and {MAX_STRIPE_WIDTH}")
+        with self._state_connect() as state:
+            phase, draining, _, _, _, _ = self._read_meta(state)
+            if phase == "draining":
+                raise ValueError(
+                    "cannot register a stripe while a drain is in progress")
+            row = state.execute(
+                "SELECT width FROM stripe_meta WHERE stripe_id = ?",
+                (stripe_id,)).fetchone()
+            if row is not None:
+                members = {key for (key,) in state.execute(
+                    "SELECT key FROM stripe_members WHERE stripe_id = ?",
+                    (stripe_id,))}
+                if row[0] != width or members != set(keys):
+                    raise ValueError(
+                        "stripe_id is already registered with a different "
+                        "definition")
+                return None  # idempotent retry: no shard access needed
+            if state.execute(
+                    "SELECT 1 FROM stripe_members WHERE key IN (?, ?, ?) LIMIT 1",
+                    tuple(keys)).fetchone() is not None:
+                raise ValueError("a key may belong to at most one stripe")
+            count = state.execute("SELECT COUNT(*) FROM stripe_meta").fetchone()[0]
+            if count >= MAX_STRIPES:
+                raise ValueError(
+                    f"a managed group holds at most {MAX_STRIPES} stripes")
+        names = self._active_names(phase, draining)
+        owners = {key: self._rendezvous(key, names) for key in keys}
+        if len(set(owners.values())) != _STRIPE_MEMBERS:
+            raise ValueError(
+                "stripe members must belong to three different active nodes")
+        values = {}
+        for key in keys:
+            with self._open(owners[key]) as shard:
+                row = shard.execute(
+                    "SELECT value FROM entries WHERE key = ?", (key,)).fetchone()
+            if row is None:
+                raise ValueError(
+                    f"member key {key!r} is missing on shard {owners[key]!r}")
+            if len(row[0]) > width:
+                raise ValueError(
+                    f"member value for {key!r} exceeds width {width}")
+            values[key] = row[0]
+        parity = self._stripe_parity(values.values(), width)
+        with self._state_connect() as state:
+            state.execute("BEGIN IMMEDIATE")
+            try:
+                state.execute(
+                    "INSERT INTO stripe_meta(stripe_id, width, parity) "
+                    "VALUES (?, ?, ?)", (stripe_id, width, parity))
+                for key in keys:
+                    value = values[key]
+                    state.execute(
+                        "INSERT INTO stripe_members(key, stripe_id, value_length, "
+                        "digest) VALUES (?, ?, ?, ?)",
+                        (key, stripe_id, len(value),
+                         hashlib.sha256(value).digest()))
+                state.execute("COMMIT")
+            except BaseException:
+                state.execute("ROLLBACK")
+                raise
+        return None
+
+    def drop_stripe(self, stripe_id):
+        """Drop a stripe once all three members read back their committed values."""
+        self._require_managed()
+        self._check_stripe_id(stripe_id)
+        with self._state_connect() as state:
+            phase, draining, _, _, _, _ = self._read_meta(state)
+            if state.execute(
+                    "SELECT 1 FROM stripe_meta WHERE stripe_id = ?",
+                    (stripe_id,)).fetchone() is None:
+                return None
+            members = tuple(state.execute(
+                "SELECT key, value_length, digest FROM stripe_members "
+                "WHERE stripe_id = ?", (stripe_id,)))
+        names = self._active_names(phase, draining)
+        for key, mlen, mdigest in members:
+            owner = self._rendezvous(key, names)
+            with self._open(owner) as shard:
+                row = shard.execute(
+                    "SELECT value FROM entries WHERE key = ?", (key,)).fetchone()
+            if row is None or len(row[0]) != mlen \
+                    or hashlib.sha256(row[0]).digest() != mdigest:
+                raise ShardUnavailable(
+                    f"stripe member {key!r} on shard {owner!r} cannot be "
+                    "verified; protection is kept")
+        with self._state_connect() as state:
+            state.execute("BEGIN IMMEDIATE")
+            try:
+                state.execute(
+                    "DELETE FROM stripe_members WHERE stripe_id = ?", (stripe_id,))
+                state.execute(
+                    "DELETE FROM stripe_meta WHERE stripe_id = ?", (stripe_id,))
+                state.execute("COMMIT")
+            except BaseException:
+                state.execute("ROLLBACK")
+                raise
+        return None
 
     # ------------------------------------------------------------- maintenance
 
@@ -502,6 +873,9 @@ class ShardMap:
             if object_count > 0:
                 raise ValueError(
                     "the object pool still holds registered objects")
+            if db.execute("SELECT 1 FROM stripe_meta LIMIT 1").fetchone() is not None:
+                raise ValueError(
+                    "protection stripes must be dropped before a drain")
             self._check_node_identity(node)
             db.execute("BEGIN IMMEDIATE")
             db.execute("UPDATE meta SET phase = 'draining', draining_node = ? WHERE slot = 1",
@@ -663,9 +1037,20 @@ class ShardMap:
         return token, base_revision
 
     def _capture_baseline(self, token, names):
-        """Freeze the logical key/value set visible at the active topology."""
+        """Freeze the logical key/value set visible at the active topology.
+
+        Protected members whose on-disk bytes are missing or corrupted join
+        the baseline with their parity-recovered value; an unrecoverable
+        member refuses the capture (and the mirror slot is released).
+        """
         batch = []
         with self._state_connect() as state:
+            stripe_ids = [row[0] for row in state.execute(
+                "SELECT stripe_id FROM stripe_meta")]
+            stripes = self._load_stripes(state, stripe_ids) if stripe_ids else {}
+            protected = {key: sid for sid, stripe in stripes.items()
+                         for key in stripe["members"]}
+            scanned = {}  # protected key -> on-disk bytes on its owner shard
             state.execute("BEGIN IMMEDIATE")
             try:
                 for name in names:
@@ -676,12 +1061,44 @@ class ShardMap:
                             # copies: only the current owner's row is logical data.
                             if self._rendezvous(key, names) != name:
                                 continue
+                            sid = protected.get(key)
+                            if sid is not None:
+                                scanned[key] = value
+                                mlen, mdigest = stripes[sid]["members"][key]
+                                if len(value) != mlen or \
+                                        hashlib.sha256(value).digest() != mdigest:
+                                    continue  # corrupted: recovered below
                             batch.append((token, key.encode("utf-8"), value))
                             if len(batch) >= _BASELINE_INSERT_CHUNK:
                                 state.executemany(
                                     "INSERT INTO mirror_baseline(token, key, value) "
                                     "VALUES (?, ?, ?)", batch)
                                 batch.clear()
+                # Protected members that were missing or corrupted on their
+                # shard are recovered from the two verified mates.
+                for sid, stripe in stripes.items():
+                    for key, (mlen, mdigest) in stripe["members"].items():
+                        value = scanned.get(key)
+                        if value is not None and len(value) == mlen \
+                                and hashlib.sha256(value).digest() == mdigest:
+                            continue  # already captured from disk
+                        current = {}
+                        for other, (olen, odigest) in stripe["members"].items():
+                            if other == key:
+                                continue
+                            other_value = scanned.get(other)
+                            if other_value is None or len(other_value) != olen \
+                                    or hashlib.sha256(other_value).digest() != odigest:
+                                raise StripeUnrecoverable(
+                                    f"stripe member {key!r} is unrecoverable")
+                            current[other] = other_value
+                        recovered = self._recovered_value(stripe, key, current)
+                        batch.append((token, key.encode("utf-8"), recovered))
+                        if len(batch) >= _BASELINE_INSERT_CHUNK:
+                            state.executemany(
+                                "INSERT INTO mirror_baseline(token, key, value) "
+                                "VALUES (?, ?, ?)", batch)
+                            batch.clear()
                 if batch:
                     state.executemany(
                         "INSERT INTO mirror_baseline(token, key, value) "
