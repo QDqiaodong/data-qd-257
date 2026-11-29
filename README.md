@@ -51,12 +51,81 @@ with TemporaryDirectory() as directory:
 
 完整叙事版（含离线、改写、重开、确认拒绝类型）见 `drain_demo.py`。
 
+## 原子发布与在线镜像交接
+
+受管盘组规模为 2–16 个原始节点、至多 100,000 个不同业务键；单键为非空字符串且不超过 256 个 UTF-8 字节，单值为不超过 64 KiB 的 `bytes`，超限抛 `ValueError`。受管模式下，发布方用 `put_batch(expected, updates)` 按调用开始时的同一活动拓扑，一次核对并提交一组改动（两映射键并集至多 8 个）。`expected` 的值是精确旧 `bytes`，或用 `None` 表示键必须不存在；空字节 `b""` 是合法的已有值。任一预期不符抛 `BatchConflict` 且不写入；所需分片不可读或拒绝写入抛 `ShardUnavailable`，已提交的分片会按提交前镜像回滚，业务值、镜像可见提交和摘盘进度都不会留下半批。非法参数抛 `ValueError`，整数参数不接受布尔值。
+
+每次成功的受管 `put` 或 `put_batch` 形成一个组内连续提交号（从 0 开始，相同值写入也计数）；`put_batch` 返回提交号，`put` 仍返回归属节点名。提交记录保存在 `state_path`，普通 `ShardMap` 按同一活动拓扑可直接读到已提交字节。
+
+镜像侧用四个接口完成“基线 + 增量”的续读交接，同一受管盘组一次只保留一个镜像：
+
+1. `begin_mirror(change_budget)`：预算 1–128，返回不透明 `token` 与 `base_revision`（基线之后第一个提交号的前一编号，全新库为 -1）。基线是打开时全组逻辑键值的冻结副本，按 UTF-8 字节序存入状态库；摘盘期间已搬到目标但未接管的副本不会重复出现，也不会盖掉源值。活动分片不可读或身份不符抛 `ShardUnavailable`，且不占名额。
+2. `snapshot_page(token, after_key, limit)`：`limit` 1–64，`after_key=None` 从头读，否则从严格大于该有效键处继续；满页返回满页，读尽返回 `[]`。基线被冻结后，线上再改写未拉取的键或插入新键都不影响分页，重开进程后用同一 token 继续读。
+3. `seal_mirror(token)`：返回封存提交号并固定交接边界；封存后的线上写入和重复封存都不会推进它。封存后镜像不再消耗预算。
+4. `changes_page(token, after_revision, limit)`：只在封存后可用，按提交号递增返回 `(revision, updates)`，整次提交（含 `put` 的单条）不会被拆到两页；只交付 `base_revision` 之后到封存号之间的记录。未封存读取增量抛 `ValueError`。
+
+未封存时只有成功提交消耗预算：恰好达到预算仍可完整封存；下一次成功提交超过预算时业务写入照常成功，但镜像失去资格，此后用该 token 读基线、封存或读增量都抛 `MirrorExpired`。`close_mirror(token)` 释放名额与该镜像的基线数据（提交历史保留）。无效/已释放 token、名额已占用、静态实例调用新接口均抛 `ValueError`。
+
+### 发布与镜像交接示例（临时库可运行）
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from shard_map import (ShardMap, BatchConflict, MirrorExpired,
+                       ShardUnavailable, initialize_node)
+
+with TemporaryDirectory() as directory:
+    root = Path(directory)
+    nodes = {name: root / f"{name}.db" for name in ("drain", "east", "west")}
+    for name, path in nodes.items():
+        initialize_node(path, name)
+    publisher = ShardMap(nodes, state_path=root / "state.db")
+
+    # 条件发布：expected 描述旧值，None 表示键必须不存在
+    publisher.put_batch({}, {"config/manifest": b"v1", "config/payload": b""})
+    try:
+        publisher.put_batch({"config/payload": None},  # 实际已有空字节
+                            {"config/manifest": b"v2"})
+    except BatchConflict:
+        ...  # 预期不符：整组不写入，提交号也不增加
+    revision = publisher.put_batch(
+        {"config/manifest": b"v1", "config/payload": b""},
+        {"config/manifest": b"v2", "config/payload": b"data"})
+
+    # 另一进程打开镜像：预算 2，分页拉冻结基线
+    token, base_revision = ShardMap(
+        nodes, state_path=root / "state.db").begin_mirror(2)
+    baseline, after_key = {}, None
+    while True:
+        page = publisher.snapshot_page(token, after_key, 64)
+        if not page:
+            break
+        baseline.update(page)
+        after_key = page[-1][0]
+
+    seal_revision = publisher.seal_mirror(token)
+    # 按每页一个提交拉增量并回放到镜像库
+    mirror = dict(baseline)
+    cursor = base_revision
+    while True:
+        page = publisher.changes_page(token, cursor, 1)
+        if not page:
+            break
+        for rev, updates in page:
+            mirror.update(updates)       # 镜像侧按原始整批重放
+        cursor = page[-1][0]
+    assert seal_revision == revision
+```
+
+> 镜像过量的处理：未封存镜像在第 `budget + 1` 次成功提交后，业务写入仍然成功，但该 token 的任何读取/封存调用都抛 `MirrorExpired`；调用 `close_mirror(token)` 释放名额后重新 `begin_mirror`，新基线即包含最新线上值。分片不可用时 `put_batch` 抛 `ShardUnavailable` 并自动回滚已提交分片，调用方修复分片后用相同参数重试即可。完整端到端叙事（含 SQLite 写入拒绝、摘盘协同、重开续读、两份盘组预算对照）见 `mirror_demo.py`。
+
 Python 3.9+，仅标准库，无需安装依赖。
 
 ```sh
 python3 -m unittest -v
 python3 demo.py
 python3 drain_demo.py
+python3 mirror_demo.py
 ```
 
 演示通过新实例读到 `release-6`，移走该键的归属分片后明确报 `ShardUnavailable`。
