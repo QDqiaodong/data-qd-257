@@ -188,6 +188,52 @@ with TemporaryDirectory() as directory:
 
 完整叙事版（离线时实际删除/阻塞/占用字节、改挂根前后的准入对照、两份盘组）见 `object_demo.py`。
 
+## 跨池安装发布（制品库 → 上线环境）
+
+制品库和上线环境各是一组已启用对象池的受管盘组，状态库与节点文件互不重合。`target.install_release(source, source_root, target_root)` 把 `source` 里 `source_root` 指向的整套发布原子替换到上线环境的 `target_root`（现有根或可新建的根名），成功返回安装后的根对象 ID。两池都未在摘盘，沿用各自的活动拓扑；目标活动节点须为 2–8 个，目标状态库与参与写入的分片使用 SQLite 磁盘回滚日志。新发布与被替换的旧发布各最多涉及 4,096 个不同对象。
+
+- 确定范围：沿源根递归纳入全部引用对象（同一 ID 只纳入一次），只按受影响的根与引用判断影响范围，不扫描两个池的全部正文，无关分片不可访问不妨碍安装。根参数、调用模式、文件路径重合、不存在的源根、根数越限或闭包越限均抛 `ValueError`。
+- 正文复用与校验：目标已登记且归属片实际正文与源对象的长度及内容 ID（原正文加排序后的直接子 ID 计算，空正文有效）相符时直接复用，不再读取源片；目标未登记、缺正文或内容不符时，从源归属片取正文并用同样规则校验，再在目标归属片写入或修正。拿不到可信正文、必须访问的节点不可用、身份不符或 SQLite 拒绝写入均抛 `ShardUnavailable`。修正已登记对象不新增计费、不重复计算引用；安装不改变任何源根、源对象和源配额。
+- 容量与切换：只释放被替换的旧 `target_root` 闭包中不在新闭包里、且随撤根失去最后引用的对象；其他具名根和仍登记对象的直接引用都保留（即使引用者未挂根），闭包外对象不能用来腾空间。按应删除对象与实际新增对象的登记大小和数量核算切换后用量，参数和闭包有效后任一额度不够即抛 `ObjectCapacityExceeded`（无须访问正文）；应释放的目标分片无法删除按 `ShardUnavailable` 拒绝，不提前兑现这部分容量。
+- 原子性：切换后的根、新对象及其正文、旧对象的删除、其他根的可读性、引用计数和配额在一个跨状态库与参与分片的 SQLite 事务中一起成立。普通失败返回时前后一致；安装进程意外退出后，目标文件恢复可读写时仅重开目标就能使用完整的旧发布或完整的新发布（恢复不依赖源池），并能重新安装；不残留未登记的新正文，已登记对象不失去原可读正文。重复安装同一个仍完整的发布不重复登记、不扣配额、不附加引用。普通键值、提交编号、已有镜像和条带保护不参与对象发布，原接口行为照旧。
+
+### 最小安装示例（临时库可运行）
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from shard_map import (ObjectCapacityExceeded, ShardMap,
+                       ShardUnavailable, initialize_node)
+
+with TemporaryDirectory() as directory:
+    root = Path(directory)
+    (root / "repo").mkdir()
+    (root / "live").mkdir()
+    repo_nodes = {name: root / "repo" / f"{name}.db"
+                  for name in ("source-east", "source-west")}
+    live_nodes = {name: root / "live" / f"{name}.db" for name in ("east", "west")}
+    for name, path in {**repo_nodes, **live_nodes}.items():
+        initialize_node(path, name)
+    repo = ShardMap(repo_nodes, state_path=root / "repo" / "state.db")
+    live = ShardMap(live_nodes, state_path=root / "live" / "state.db")
+    repo.enable_objects(1_000_000)
+    live.enable_objects(64)                    # 上线环境只剩少量容量
+
+    payload = repo.put_object(b"payload-v2")
+    manifest = repo.put_object(b"manifest-v2", (payload,))
+    repo.set_root("release", manifest)
+
+    try:
+        root_id = live.install_release(repo, "release", "live")
+    except ObjectCapacityExceeded:
+        ...  # 容量不足：旧根独占空间不够腾，撤下不再需要的根后重试同一调用
+    except ShardUnavailable:
+        ...  # 分片不可用或拿不到可信正文：修复后用同一调用重试，前后状态一致
+    print(live.get_object(live.get_root("live")))
+```
+
+容量不足：`ObjectCapacityExceeded` 在访问任何正文之前抛出，两个池都不变；撤下不再需要的根（或回收闭包外可回收对象）释放额度后重试同一调用即可。分片不可用：`ShardUnavailable` 表示需要的节点离线、身份不符、拿不到可信正文或写入被拒，修复分片后重试。安装进程重启或崩溃：重开目标（不需要源池）即见完整旧发布或完整新发布，直接重试同一调用；重复安装同一个仍完整的发布是无副作用的重试。完整叙事版（live/hold 对照、共享正文损坏修正、触发器拒写与子进程中途退出后的重开核对）见 `install_demo.py`。
+
 ## 单分片故障保护（条带）
 
 受管盘组可以把恰好三个普通键登记为一个保护条带：三个键必须已经存在、分别归属三个不同的活动节点。登记后业务字节仍只存于原归属片，受管状态库的 `stripe_` 前缀新表额外保存一份逐字节异或校验和与各成员的长度、SHA-256 摘要；任一分片暂时离线或盘上字节损坏时，读取方仍能用另外两片已验证原值恢复出最后一次成功提交的确切字节。登记与撤销都不是业务提交，不产生提交号。
@@ -270,6 +316,7 @@ python3 demo.py
 python3 drain_demo.py
 python3 mirror_demo.py
 python3 object_demo.py
+python3 install_demo.py
 python3 stripe_demo.py
 ```
 

@@ -24,6 +24,9 @@ MAX_OBJECT_CAPACITY = 6_553_600_000
 MAX_OBJECTS = 100_000
 MAX_OBJECT_ROOTS = 256
 MAX_RECLAIM_BATCH = 64
+MAX_INSTALL_CLOSURE = 4_096
+MIN_INSTALL_NODES = 2
+MAX_INSTALL_NODES = 8
 MAX_STRIPES = 1_024
 MAX_STRIPE_WIDTH = 65_536
 MAX_STRIPE_ID_BYTES = 64
@@ -1498,4 +1501,309 @@ class ShardMap:
                 "SELECT 1 FROM objects WHERE refcount = 0 LIMIT 1").fetchone() is not None
         return {"work": work, "removed": removed, "blocked": blocked,
                 "pending": pending}
+
+    # -------------------------------------------------------- release install
+
+    @staticmethod
+    def _release_closure(state, root_id):
+        """Metadata of every object reachable from ``root_id``.
+
+        Returns ``{object_id: (size, children, owner, refcount)}`` using only
+        the managed state database: the affected roots and references decide
+        the scope, never a sweep of all bodies.  A release may span at most
+        ``MAX_INSTALL_CLOSURE`` distinct objects.
+        """
+        closure = {}
+        queue = [root_id]
+        while queue:
+            object_id = queue.pop()
+            if object_id in closure:
+                continue
+            row = state.execute(
+                "SELECT size, children, owner, refcount FROM objects "
+                "WHERE object_id = ?", (object_id,)).fetchone()
+            if row is None:
+                raise ShardUnavailable(
+                    f"release references unregistered object {object_id!r}")
+            children = tuple(json.loads(row[1]))
+            closure[object_id] = (row[0], children, row[2], row[3])
+            queue.extend(children)
+            if len(closure) > MAX_INSTALL_CLOSURE:
+                raise ValueError(
+                    f"a release may involve at most {MAX_INSTALL_CLOSURE} "
+                    "distinct objects")
+        return closure
+
+    @staticmethod
+    def _release_body_matches(object_id, body, size, children):
+        """A body is trustworthy when its length and content id match."""
+        return len(body) == size and \
+            ShardMap._object_digest(body, children) == object_id
+
+    def install_release(self, source, source_root, target_root):
+        """Atomically replace ``target_root`` with the release at ``source_root``.
+
+        ``source`` is the managed artifact pool, ``self`` the managed live
+        pool; their state databases and node files must not overlap, and
+        neither pool may be draining.  The whole release reachable from
+        ``source_root`` is delivered: objects already registered here whose
+        target shard holds a body matching the source object's length and
+        content id are reused without reading the source copy; every other
+        object is fetched from its source owner shard, verified the same
+        way, and written or corrected on its target owner shard.  Only
+        objects exclusive to the replaced ``target_root`` closure that lose
+        their last reference in the switch are deleted, and their freed
+        quota counts in the same atomic switch.  Returns the installed root
+        object id.
+        """
+        self._require_managed()
+        if not isinstance(source, ShardMap) or not source._managed:
+            raise ValueError(
+                "source must be a managed ShardMap with an enabled object pool")
+        self._check_root_name(source_root)
+        self._check_root_name(target_root)
+        own_files = {self._state_path}
+        own_files.update(str(path) for path in self._nodes.values())
+        source_files = {source._state_path}
+        source_files.update(str(path) for path in source._nodes.values())
+        if own_files & source_files:
+            raise ValueError(
+                "source and target state databases and node files must not "
+                "overlap")
+
+        # ---- the release to deliver: source metadata only, no bodies yet
+        with source._state_connect() as source_state:
+            source._object_phase(source_state)
+            source_enabled, _, _, _, _ = source._read_object_meta(source_state)
+            if not source_enabled:
+                raise ValueError("the source object pool has not been enabled")
+            row = source_state.execute(
+                "SELECT object_id FROM object_roots WHERE name = ?",
+                (source_root,)).fetchone()
+            if row is None:
+                raise ValueError(f"unknown source root {source_root!r}")
+            new_root_id = row[0]
+            new_closure = self._release_closure(source_state, new_root_id)
+
+        # ---- target metadata: replaced closure, registrations, quota
+        with self._state_connect() as state:
+            phase, draining = self._object_phase(state)
+            enabled, capacity, used, count, _ = self._read_object_meta(state)
+            if not enabled:
+                raise ValueError("the target object pool has not been enabled")
+            names = self._active_names(phase, draining)
+            if not MIN_INSTALL_NODES <= len(names) <= MAX_INSTALL_NODES:
+                raise ValueError(
+                    f"install requires between {MIN_INSTALL_NODES} and "
+                    f"{MAX_INSTALL_NODES} active target nodes")
+            row = state.execute(
+                "SELECT object_id FROM object_roots WHERE name = ?",
+                (target_root,)).fetchone()
+            old_root_id = row[0] if row is not None else None
+            if old_root_id is None:
+                roots = state.execute(
+                    "SELECT COUNT(*) FROM object_roots").fetchone()[0]
+                if roots >= MAX_OBJECT_ROOTS:
+                    raise ValueError(
+                        f"a group holds at most {MAX_OBJECT_ROOTS} named roots")
+                old_closure = {}
+            else:
+                old_closure = self._release_closure(state, old_root_id)
+            registered = {}
+            for object_id in new_closure:
+                row = state.execute(
+                    "SELECT owner FROM objects WHERE object_id = ?",
+                    (object_id,)).fetchone()
+                if row is not None:
+                    registered[object_id] = row[0]
+
+        # Only objects exclusive to the replaced release may be freed, and
+        # only when the root switch removes their last reference; every other
+        # named root and every reference from a still-registered object keeps
+        # them, rooted or not.  The graph is acyclic (children must be
+        # registered before their referrers), so the cascade terminates.
+        candidates = set(old_closure) - set(new_closure)
+        deleted = []
+        if candidates:
+            remaining = {object_id: meta[3]
+                         for object_id, meta in old_closure.items()}
+            if old_root_id != new_root_id:
+                remaining[old_root_id] -= 1
+            stack = [object_id for object_id in candidates
+                     if remaining[object_id] == 0]
+            deleted_set = set()
+            while stack:
+                object_id = stack.pop()
+                if object_id in deleted_set:
+                    continue
+                deleted_set.add(object_id)
+                deleted.append(object_id)  # parents always precede children
+                for child in old_closure[object_id][1]:
+                    remaining[child] -= 1
+                    if child in candidates and remaining[child] == 0:
+                        stack.append(child)
+
+        to_register = [object_id for object_id in new_closure
+                       if object_id not in registered]
+        add_bytes = sum(new_closure[object_id][0] for object_id in to_register)
+        del_bytes = sum(old_closure[object_id][0] for object_id in deleted)
+        # Quota is settled from registrations alone, before any body is read.
+        if used + add_bytes - del_bytes > capacity:
+            raise ObjectCapacityExceeded("the object pool is out of capacity")
+        if count + len(to_register) - len(deleted) > MAX_OBJECTS:
+            raise ObjectCapacityExceeded(
+                f"a group holds at most {MAX_OBJECTS} objects")
+
+        # ---- bodies: reuse verified target bodies, fetch the rest
+        writes = {}  # object_id -> (target owner, verified body)
+        for object_id, (size, children, source_owner, _) in new_closure.items():
+            owner = registered.get(object_id)
+            if owner is not None:
+                try:
+                    with self._open(owner) as shard:
+                        row = shard.execute(
+                            "SELECT value FROM object_bodies "
+                            "WHERE object_id = ?", (object_id,)).fetchone()
+                except ShardUnavailable:
+                    row = None  # cannot verify: replace it from the source
+                if row is not None and self._release_body_matches(
+                        object_id, row[0], size, children):
+                    continue  # verified body already on the target shard
+            else:
+                owner = self._rendezvous(object_id, names)
+            with source._open(source_owner) as shard:
+                row = shard.execute(
+                    "SELECT value FROM object_bodies WHERE object_id = ?",
+                    (object_id,)).fetchone()
+            if row is None:
+                raise ShardUnavailable(
+                    f"no trustworthy body for object {object_id!r}")
+            body = row[0]
+            if not self._release_body_matches(object_id, body, size, children):
+                raise ShardUnavailable(
+                    f"source body for object {object_id!r} failed verification")
+            writes[object_id] = (owner, body)
+
+        if not writes and not deleted and old_root_id == new_root_id:
+            return new_root_id  # the same complete release is already installed
+
+        # ---- one atomic switch across the state db and the involved shards
+        shard_writes = {}
+        for object_id, (owner, body) in writes.items():
+            shard_writes.setdefault(owner, []).append((object_id, body))
+        shard_deletes = {}
+        for object_id in deleted:
+            owner = old_closure[object_id][2]
+            shard_deletes.setdefault(owner, []).append(object_id)
+        involved = sorted(set(shard_writes) | set(shard_deletes))
+
+        state = sqlite3.connect(self._state_path, timeout=30.0,
+                                isolation_level=None, uri=True)
+        try:
+            try:
+                state.execute("PRAGMA journal_mode = DELETE")
+            except sqlite3.Error as error:
+                raise ShardUnavailable(
+                    f"managed state is unavailable: {error}") from error
+            aliases = {}
+            for index, owner in enumerate(involved):
+                alias = f"install_shard_{index}"
+                try:
+                    state.execute("ATTACH DATABASE ? AS " + alias,
+                                  (self._nodes[owner].as_uri() + "?mode=rw",))
+                    row = state.execute(
+                        f"SELECT name FROM {alias}.shard_identity "
+                        "WHERE slot = 1").fetchone()
+                    state.execute(f"PRAGMA {alias}.journal_mode = DELETE")
+                except sqlite3.Error as error:
+                    raise ShardUnavailable(f"shard {owner!r}: {error}") from error
+                if row != (owner,):
+                    raise ShardUnavailable(
+                        f"shard {owner!r} has the wrong identity")
+                aliases[owner] = alias
+            try:
+                # Rollback-journal mode makes this multi-file transaction
+                # atomic: a crash anywhere leaves every file either fully at
+                # the pre-install state or fully at the post-install state,
+                # so no unregistered body and no bodiless registration can
+                # ever be left behind.
+                state.execute("BEGIN IMMEDIATE")
+                for owner in sorted(shard_writes):
+                    alias = aliases[owner]
+                    state.execute(
+                        f"CREATE TABLE IF NOT EXISTS {alias}.object_bodies ("
+                        "object_id TEXT PRIMARY KEY, value BLOB NOT NULL)")
+                    for object_id, body in sorted(shard_writes[owner]):
+                        state.execute(
+                            f"INSERT OR REPLACE INTO {alias}.object_bodies("
+                            "object_id, value) VALUES (?, ?)",
+                            (object_id, body))
+                for owner in sorted(shard_deletes):
+                    alias = aliases[owner]
+                    for object_id in sorted(shard_deletes[owner]):
+                        state.execute(
+                            f"DELETE FROM {alias}.object_bodies "
+                            "WHERE object_id = ?", (object_id,))
+                for object_id in to_register:
+                    size, children, _, _ = new_closure[object_id]
+                    state.execute(
+                        "INSERT INTO objects(object_id, size, children, owner, "
+                        "refcount) VALUES (?, ?, ?, ?, 0)",
+                        (object_id, size,
+                         json.dumps(sorted(children), separators=(",", ":")),
+                         writes[object_id][0]))
+                for object_id in to_register:
+                    for child in new_closure[object_id][1]:
+                        state.execute(
+                            "UPDATE objects SET refcount = refcount + 1 "
+                            "WHERE object_id = ?", (child,))
+                if old_root_id is None:
+                    state.execute(
+                        "INSERT INTO object_roots(name, object_id) "
+                        "VALUES (?, ?)", (target_root, new_root_id))
+                    state.execute(
+                        "UPDATE objects SET refcount = refcount + 1 "
+                        "WHERE object_id = ?", (new_root_id,))
+                elif old_root_id != new_root_id:
+                    state.execute(
+                        "UPDATE object_roots SET object_id = ? WHERE name = ?",
+                        (new_root_id, target_root))
+                    state.execute(
+                        "UPDATE objects SET refcount = refcount - 1 "
+                        "WHERE object_id = ?", (old_root_id,))
+                    state.execute(
+                        "UPDATE objects SET refcount = refcount + 1 "
+                        "WHERE object_id = ?", (new_root_id,))
+                for object_id in deleted:
+                    cursor = state.execute(
+                        "DELETE FROM objects WHERE object_id = ? "
+                        "AND refcount = 0", (object_id,))
+                    if cursor.rowcount != 1:
+                        raise ShardUnavailable(
+                            f"object {object_id!r} is still referenced")
+                    for child in old_closure[object_id][1]:
+                        state.execute(
+                            "UPDATE objects SET refcount = refcount - 1 "
+                            "WHERE object_id = ?", (child,))
+                state.execute(
+                    "UPDATE object_meta SET used_bytes = used_bytes + ?, "
+                    "object_count = object_count + ? WHERE slot = 1",
+                    (add_bytes - del_bytes, len(to_register) - len(deleted)))
+                state.execute("COMMIT")
+            except ShardUnavailable:
+                try:
+                    state.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
+            except sqlite3.Error as error:
+                try:
+                    state.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise ShardUnavailable(
+                    f"the install transaction was refused: {error}") from error
+        finally:
+            state.close()
+        return new_root_id
 
