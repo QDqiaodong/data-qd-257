@@ -30,6 +30,10 @@ MAX_INSTALL_NODES = 8
 MAX_STRIPES = 1_024
 MAX_STRIPE_WIDTH = 65_536
 MAX_STRIPE_ID_BYTES = 64
+MAX_FEED_CAPACITY = 16_777_216
+MAX_FEED_SUBSCRIPTIONS = 8
+MAX_FEED_NAME_BYTES = 64
+MAX_FEED_PREFIX_BYTES = 256
 _STRIPE_MEMBERS = 3
 _OBJECT_ID_HEX = frozenset("0123456789abcdef")
 _BASELINE_INSERT_CHUNK = 500
@@ -57,6 +61,10 @@ class BatchConflict(RuntimeError):
 
 class MirrorExpired(RuntimeError):
     pass
+
+
+class ChangeFeedFull(Exception):
+    """The change-feed retention capacity cannot hold this publication."""
 
 
 def _identity(db):
@@ -126,6 +134,7 @@ class ShardMap:
                 self._create_mirror_tables(db)
                 self._create_object_tables(db)
                 self._create_stripe_tables(db)
+                self._create_feed_tables(db)
                 db.execute("COMMIT")
                 return
             try:
@@ -153,6 +162,7 @@ class ShardMap:
                 self._create_mirror_tables(db)
                 self._create_object_tables(db)
                 self._create_stripe_tables(db)
+                self._create_feed_tables(db)
                 # Legacy state may already hold business data written before the
                 # counter existed: backfill the count from the active shards.
                 phase, draining, _, _, _, _ = db.execute(
@@ -195,6 +205,39 @@ class ShardMap:
         db.execute("CREATE TABLE IF NOT EXISTS stripe_members ("
                    "key TEXT PRIMARY KEY, stripe_id TEXT NOT NULL, "
                    "value_length INTEGER NOT NULL, digest BLOB NOT NULL)")
+
+    @staticmethod
+    def _create_feed_tables(db):
+        # Retained historical payloads live only in these ``feed_`` tables;
+        # a (revision, key) row exists exactly while a live subscription or a
+        # retained mirror still requires that change.
+        db.execute("CREATE TABLE IF NOT EXISTS feed_meta ("
+                   "slot INTEGER PRIMARY KEY CHECK(slot = 1), "
+                   "enabled INTEGER NOT NULL DEFAULT 0, "
+                   "capacity_bytes INTEGER NOT NULL DEFAULT 0, "
+                   "used_bytes INTEGER NOT NULL DEFAULT 0)")
+        db.execute("INSERT OR IGNORE INTO feed_meta("
+                   "slot, enabled, capacity_bytes, used_bytes) "
+                   "VALUES (1, 0, 0, 0)")
+        db.execute("CREATE TABLE IF NOT EXISTS feed_subs ("
+                   "token TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, "
+                   "prefix BLOB NOT NULL, start_rev INTEGER NOT NULL, "
+                   "last_ack INTEGER NOT NULL)")
+        db.execute("CREATE TABLE IF NOT EXISTS feed_entries ("
+                   "rev INTEGER NOT NULL, key TEXT NOT NULL, value BLOB NOT NULL, "
+                   "PRIMARY KEY(rev, key)) WITHOUT ROWID")
+        db.execute("CREATE TABLE IF NOT EXISTS feed_pending ("
+                   "token TEXT NOT NULL, rev INTEGER NOT NULL, key TEXT NOT NULL, "
+                   "PRIMARY KEY(token, rev, key)) WITHOUT ROWID")
+        # Read paging and ack probes locate one subscription's matching
+        # revisions directly; no other subscription's debt is scanned.
+        db.execute("CREATE INDEX IF NOT EXISTS feed_pending_rev "
+                   "ON feed_pending(token, rev)")
+        db.execute("CREATE TABLE IF NOT EXISTS feed_mirror_pending ("
+                   "token TEXT NOT NULL, rev INTEGER NOT NULL, key TEXT NOT NULL, "
+                   "PRIMARY KEY(token, rev, key)) WITHOUT ROWID")
+        db.execute("CREATE INDEX IF NOT EXISTS feed_mirror_pending_rev "
+                   "ON feed_mirror_pending(token, rev)")
 
     @staticmethod
     def _create_object_tables(db):
@@ -361,8 +404,9 @@ class ShardMap:
         same state transaction as the visible commit record.
         """
         with self._state_connect() as state:
-            phase, draining, _, _, _, key_count = self._read_meta(state)
+            phase, draining, _, _, next_revision, key_count = self._read_meta(state)
             stripes = self._load_involved_stripes(state, set(updates) | set(expected))
+            feed = self._feed_configuration(state)
         names = self._active_names(phase, draining)
         switched = phase == "switched"
         member_of = {key: sid for sid, stripe in stripes.items()
@@ -451,6 +495,11 @@ class ShardMap:
                     raise ValueError(
                         f"a managed group holds at most {MAX_BUSINESS_KEYS} "
                         "distinct business keys")
+                # Change-feed retention admission runs only after every
+                # parameter/expectation/business-cap check and before any
+                # business byte is modified: a rejected write starts nothing.
+                if feed is not None:
+                    self._feed_check_admission(feed, next_revision, updates)
                 # All expectations verified against the same topology snapshot:
                 # apply the writes while every involved shard is locked.
                 try:
@@ -498,12 +547,13 @@ class ShardMap:
                 state.execute("BEGIN IMMEDIATE")
                 revision = state.execute(
                     "SELECT next_revision FROM meta WHERE slot = 1").fetchone()[0]
-                payload = json.dumps(
-                    {key: base64.b64encode(value).decode("ascii")
-                     for key, value in updates.items()},
-                    separators=(",", ":"))
-                state.execute("INSERT INTO commits(rev, payload) VALUES (?, ?)",
-                              (revision, payload))
+                if feed is None:
+                    payload = json.dumps(
+                        {key: base64.b64encode(value).decode("ascii")
+                         for key, value in updates.items()},
+                        separators=(",", ":"))
+                    state.execute("INSERT INTO commits(rev, payload) VALUES (?, ?)",
+                                  (revision, payload))
                 state.execute(
                     "UPDATE meta SET next_revision = ?, key_count = key_count + ? "
                     "WHERE slot = 1",
@@ -533,15 +583,19 @@ class ShardMap:
                                 "INSERT INTO migration(key, ver, copied_ver) "
                                 "VALUES (?, 1, 0) "
                                 "ON CONFLICT(key) DO UPDATE SET ver = ver + 1", (key,))
-                mirror = state.execute(
-                    "SELECT token, base_revision, budget, sealed, expired "
-                    "FROM mirrors LIMIT 1").fetchone()
-                if mirror is not None:
-                    token, base_revision, budget, sealed, expired = mirror
-                    if not sealed and not expired \
-                            and revision - base_revision > budget:
-                        state.execute(
-                            "UPDATE mirrors SET expired = 1 WHERE token = ?", (token,))
+                if feed is None:
+                    mirror = state.execute(
+                        "SELECT token, base_revision, budget, sealed, expired "
+                        "FROM mirrors LIMIT 1").fetchone()
+                    if mirror is not None:
+                        token, base_revision, budget, sealed, expired = mirror
+                        if not sealed and not expired \
+                                and revision - base_revision > budget:
+                            state.execute(
+                                "UPDATE mirrors SET expired = 1 WHERE token = ?",
+                                (token,))
+                else:
+                    self._feed_record_commit(state, feed, revision, updates)
                 state.execute("COMMIT")
         except sqlite3.Error as error:
             self._compensate(update_owners, preimages, tuple(connections))
@@ -1163,24 +1217,424 @@ class ShardMap:
                 raise ValueError("changes are only available after seal_mirror")
             if not (base_revision <= after_revision <= seal_revision):
                 raise ValueError("after_revision is outside the handoff range")
-            rows = state.execute(
-                "SELECT rev, payload FROM commits "
-                "WHERE rev > ? AND rev <= ? ORDER BY rev LIMIT ?",
-                (after_revision, seal_revision, limit)).fetchall()
-        page = []
-        for revision, payload in rows:
-            updates = {key: base64.b64decode(value)
-                       for key, value in json.loads(payload).items()}
-            page.append((revision, updates))
-        return page
+            if self._feed_configuration(state) is None:
+                rows = state.execute(
+                    "SELECT rev, payload FROM commits "
+                    "WHERE rev > ? AND rev <= ? ORDER BY rev LIMIT ?",
+                    (after_revision, seal_revision, limit)).fetchall()
+                page = []
+                for revision, payload in rows:
+                    updates = {key: base64.b64decode(value)
+                               for key, value in json.loads(payload).items()}
+                    page.append((revision, updates))
+                return page
+            # Feed-enabled groups keep per-key payloads in feed_entries; the
+            # distinct revision index on the mirror's pending rows pages whole
+            # commits directly without scanning unrelated retained history.
+            revisions = [row[0] for row in state.execute(
+                "SELECT DISTINCT rev FROM feed_mirror_pending "
+                "WHERE token = ? AND rev > ? AND rev <= ? "
+                "ORDER BY rev LIMIT ?",
+                (token, after_revision, seal_revision, limit)).fetchall()]
+            page = []
+            for revision in revisions:
+                updates = dict(state.execute(
+                    "SELECT key, value FROM feed_entries "
+                    "WHERE rev = ? AND key IN ("
+                    "SELECT key FROM feed_mirror_pending "
+                    "WHERE token = ? AND rev = ?) ORDER BY key",
+                    (revision, token, revision)).fetchall())
+                page.append((revision, updates))
+            return page
 
     def close_mirror(self, token):
         self._require_managed()
         with self._state_connect() as state:
             self._mirror_row(state, token)  # unknown token -> ValueError
+            feed = self._feed_configuration(state)
+            state.execute("BEGIN IMMEDIATE")
             state.execute("DELETE FROM mirror_baseline WHERE token = ?", (token,))
             state.execute("DELETE FROM mirrors WHERE token = ?", (token,))
+            if feed is not None:
+                # Only this mirror's requirements are released; subscription
+                # debt keeps the same (revision, key) payloads retained.
+                # Closing may process every revision the mirror held, so the
+                # GC candidate scope is captured before its rows are removed.
+                scope = [row[0] for row in state.execute(
+                    "SELECT DISTINCT rev FROM feed_mirror_pending "
+                    "WHERE token = ?", (token,)).fetchall()]
+                state.execute(
+                    "DELETE FROM feed_mirror_pending WHERE token = ?", (token,))
+                self._feed_gc(state, feed, scope)
+            state.execute("COMMIT")
         return None
+    # ------------------------------------------------------------ change feed
+
+    @staticmethod
+    def _entry_size(key, value):
+        return 1 + len(key.encode("utf-8")) + len(value)
+
+    def _feed_configuration(self, state):
+        """Return ``(capacity, used)`` when the feed is enabled, else ``None``."""
+        row = state.execute(
+            "SELECT enabled, capacity_bytes, used_bytes "
+            "FROM feed_meta WHERE slot = 1").fetchone()
+        if row is None:
+            return None
+        enabled, capacity, used = row
+        return (capacity, used) if enabled else None
+
+    @staticmethod
+    def _feed_gc(state, feed, revision_scope=None):
+        """Drop retained entries that no live subscription or mirror requires.
+
+        The candidate probe is bounded to ``revision_scope`` (the revisions
+        whose retainer set just changed): on a commit that is the single new
+        revision, on an ack that revision only, on mirror expiry/close that
+        mirror's at-most-budget range.  It never sweeps unrelated retained
+        history.
+        """
+        if not revision_scope:
+            # Nothing's retainer set changed (e.g. a mirror close with no
+            # retained revisions): there is no candidate to probe.
+            return 0
+        marks = ",".join("?" for _ in revision_scope)
+        scope_clause = f" AND e.rev IN ({marks})"
+        params = tuple(revision_scope)
+        orphaned = state.execute(
+            "SELECT e.rev, e.key, e.value FROM feed_entries e "
+            "WHERE NOT EXISTS ("
+            "SELECT 1 FROM feed_pending p "
+            "WHERE p.rev = e.rev AND p.key = e.key) "
+            "AND NOT EXISTS ("
+            "SELECT 1 FROM feed_mirror_pending m "
+            "WHERE m.rev = e.rev AND m.key = e.key)"
+            + scope_clause, params).fetchall()
+        freed = 0
+        for revision, key, value in orphaned:
+            state.execute(
+                "DELETE FROM feed_entries WHERE rev = ? AND key = ?",
+                (revision, key))
+            freed += ShardMap._entry_size(key, value)
+        if freed:
+            state.execute(
+                "UPDATE feed_meta SET used_bytes = used_bytes - ? WHERE slot = 1",
+                (freed,))
+        return freed
+
+    def _feed_live_mirrors(self, state):
+        """Mirrors whose delivery requirements still retain whole commits."""
+        return [tuple(row) for row in state.execute(
+                "SELECT token, base_revision, budget, sealed FROM mirrors "
+                "WHERE expired = 0").fetchall()]
+
+    def _feed_check_admission(self, feed, revision, updates):
+        """Read-only prospective capacity check before any business write.
+
+        Computes exactly what retention would be needed if this commit
+        succeeds, including the mirror that the same commit would push over
+        its budget (its requirements count as released) but never a sealed
+        mirror, which cannot be expired by overrun rules.
+        """
+        capacity, used = feed
+        with self._state_connect() as state:
+            subscriptions = state.execute(
+                "SELECT token, prefix, start_rev FROM feed_subs").fetchall()
+            mirrors = self._feed_live_mirrors(state)
+            would_expire = set()
+            for token, base_revision, budget, sealed in mirrors:
+                if not sealed and revision - base_revision > budget:
+                    would_expire.add(token)
+            live_mirror_tokens = [token for token, _, _, _ in mirrors
+                                  if token not in would_expire]
+            required = set()
+            key_bytes = {key.encode("utf-8"): key for key in updates}
+            for _, prefix, start_rev in subscriptions:
+                if revision < start_rev:
+                    continue
+                for raw, key in key_bytes.items():
+                    if raw.startswith(prefix):
+                        required.add((revision, key))
+            if live_mirror_tokens:
+                # A mirror retains every key of the whole commit; one entry is
+                # shared across all live mirrors and every subscription.
+                required.update((revision, key) for key in updates)
+            added = sum(self._entry_size(key, updates[key])
+                        for _, key in required
+                        if state.execute(
+                            "SELECT 1 FROM feed_entries WHERE rev = ? AND key = ?",
+                            (revision, key)).fetchone() is None)
+            # Entries that would lose every retainer once expiring mirrors
+            # release this commit can give their space back in the same call.
+            freed = 0
+            if would_expire:
+                marks = ",".join("?" for _ in would_expire)
+                candidates = state.execute(
+                    f"SELECT DISTINCT rev, key FROM feed_mirror_pending "
+                    f"WHERE token IN ({marks})", tuple(would_expire)).fetchall()
+                for old_rev, key in candidates:
+                    other_mirror = state.execute(
+                        "SELECT 1 FROM feed_mirror_pending "
+                        "WHERE rev = ? AND key = ? AND token NOT IN ("
+                        f"SELECT token FROM mirrors WHERE token IN ({marks})) "
+                        "LIMIT 1", (old_rev, key, *would_expire)).fetchone()
+                    if other_mirror is not None:
+                        continue
+                    sub_need = state.execute(
+                        "SELECT 1 FROM feed_pending WHERE rev = ? AND key = ? LIMIT 1",
+                        (old_rev, key)).fetchone()
+                    if sub_need is not None:
+                        continue
+                    value = state.execute(
+                        "SELECT value FROM feed_entries WHERE rev = ? AND key = ?",
+                        (old_rev, key)).fetchone()
+                    if value is not None:
+                        freed += self._entry_size(key, value[0])
+            if used + added - freed > capacity:
+                raise ChangeFeedFull(
+                    "change feed retention capacity is insufficient")
+
+    def _feed_record_commit(self, state, feed, revision, updates):
+        """Persist exactly the retention this successful commit created.
+
+        Runs inside the post-shard state transaction together with the
+        visible revision bump, so a state failure leaves the feed at its
+        pre-commit state and the shard preimages are compensated.
+        """
+        subscriptions = state.execute(
+            "SELECT token, prefix, start_rev FROM feed_subs").fetchall()
+        mirrors = self._feed_live_mirrors(state)
+        would_expire = [token for token, base_revision, budget, sealed in mirrors
+                        if not sealed and revision - base_revision > budget]
+        # A sealed mirror's delivery requirements can never be removed by the
+        # overrun rule; only still-live unsealed mirrors retain this commit.
+        live_mirror_tokens = [token for token, _, _, _ in mirrors
+                              if token not in would_expire]
+        needed_keys = set()
+        raw_keys = {key: key.encode("utf-8") for key in updates}
+        for sub_token, prefix, start_rev in subscriptions:
+            if revision < start_rev:
+                continue
+            for key, raw in raw_keys.items():
+                if raw.startswith(prefix):
+                    needed_keys.add(key)
+        if live_mirror_tokens:
+            needed_keys.update(updates)
+        added = 0
+        for key in needed_keys:
+            if state.execute(
+                    "SELECT 1 FROM feed_entries WHERE rev = ? AND key = ?",
+                    (revision, key)).fetchone() is None:
+                state.execute(
+                    "INSERT INTO feed_entries(rev, key, value) VALUES (?, ?, ?)",
+                    (revision, key, updates[key]))
+                added += self._entry_size(key, updates[key])
+        for sub_token, prefix, start_rev in subscriptions:
+            if revision < start_rev:
+                continue
+            for key, raw in raw_keys.items():
+                if raw.startswith(prefix):
+                    state.execute(
+                        "INSERT OR IGNORE INTO feed_pending(token, rev, key) "
+                        "VALUES (?, ?, ?)", (sub_token, revision, key))
+        for mirror_token in live_mirror_tokens:
+            for key in updates:
+                state.execute(
+                    "INSERT OR IGNORE INTO feed_mirror_pending(token, rev, key) "
+                    "VALUES (?, ?, ?)", (mirror_token, revision, key))
+        if would_expire:
+            marks = ",".join("?" for _ in would_expire)
+            state.execute(
+                f"UPDATE mirrors SET expired = 1 WHERE token IN ({marks})",
+                tuple(would_expire))
+            scope = [row[0] for row in state.execute(
+                f"SELECT DISTINCT rev FROM feed_mirror_pending "
+                f"WHERE token IN ({marks})", tuple(would_expire)).fetchall()]
+            state.execute(
+                f"DELETE FROM feed_mirror_pending WHERE token IN ({marks})",
+                tuple(would_expire))
+        else:
+            scope = [revision]
+        if added:
+            state.execute(
+                "UPDATE feed_meta SET used_bytes = used_bytes + ? WHERE slot = 1",
+                (added,))
+        self._feed_gc(state, feed, scope)
+
+    def enable_change_feed(self, capacity_bytes):
+        self._require_managed()
+        if isinstance(capacity_bytes, bool) or not isinstance(capacity_bytes, int) \
+                or not (1 <= capacity_bytes <= MAX_FEED_CAPACITY):
+            raise ValueError(
+                f"capacity_bytes must be an int between 1 and {MAX_FEED_CAPACITY}")
+        with self._state_connect() as state:
+            if state.execute("SELECT 1 FROM mirrors LIMIT 1").fetchone() is not None:
+                raise ValueError(
+                    "close the retained mirror before enabling the change feed")
+            enabled, capacity, used = state.execute(
+                "SELECT enabled, capacity_bytes, used_bytes "
+                "FROM feed_meta WHERE slot = 1").fetchone()
+            if enabled:
+                if capacity != capacity_bytes:
+                    raise ValueError(
+                        "the change feed is already enabled with a different "
+                        "capacity")
+                return None
+            state.execute("BEGIN IMMEDIATE")
+            try:
+                # Pre-enable commits need no delivery and consume no quota;
+                # their payloads must not remain as persistent history.
+                state.execute("DELETE FROM commits")
+                state.execute(
+                    "UPDATE feed_meta SET enabled = 1, capacity_bytes = ?, "
+                    "used_bytes = 0 WHERE slot = 1", (capacity_bytes,))
+                state.execute("COMMIT")
+            except BaseException:
+                state.execute("ROLLBACK")
+                raise
+        return None
+
+    @staticmethod
+    def _check_feed_name(name):
+        if not isinstance(name, str) \
+                or not (1 <= len(name.encode("utf-8")) <= MAX_FEED_NAME_BYTES):
+            raise ValueError(
+                f"name must be a nonempty string of 1 to {MAX_FEED_NAME_BYTES} "
+                "UTF-8 bytes")
+
+    @staticmethod
+    def _check_feed_prefix(prefix):
+        if not isinstance(prefix, str) \
+                or len(prefix.encode("utf-8")) > MAX_FEED_PREFIX_BYTES:
+            raise ValueError(
+                f"prefix must be a string of at most {MAX_FEED_PREFIX_BYTES} "
+                "UTF-8 bytes")
+
+    def _require_feed(self, state):
+        feed = self._feed_configuration(state)
+        if feed is None:
+            raise ValueError("the change feed has not been enabled")
+        return feed
+
+    def open_change_feed(self, name, prefix):
+        self._require_managed()
+        self._check_feed_name(name)
+        self._check_feed_prefix(prefix)
+        raw_prefix = prefix.encode("utf-8")
+        with self._state_connect() as state:
+            self._require_feed(state)
+            existing = state.execute(
+                "SELECT token, prefix FROM feed_subs WHERE name = ?",
+                (name,)).fetchone()
+            if existing is not None:
+                token, stored_prefix = existing
+                if stored_prefix != raw_prefix:
+                    raise ValueError(
+                        "subscription name is already registered with a "
+                        "different prefix")
+                return token
+            count = state.execute(
+                "SELECT COUNT(*) FROM feed_subs").fetchone()[0]
+            if count >= MAX_FEED_SUBSCRIPTIONS:
+                raise ValueError(
+                    f"a group holds at most {MAX_FEED_SUBSCRIPTIONS} "
+                    "active change-feed subscriptions")
+            next_revision = state.execute(
+                "SELECT next_revision FROM meta WHERE slot = 1").fetchone()[0]
+            token = secrets.token_urlsafe(24)
+            # Deliver only commits that succeed after registration; the ack
+            # cursor starts one revision before that boundary.
+            state.execute(
+                "INSERT INTO feed_subs(token, name, prefix, start_rev, "
+                "last_ack) VALUES (?, ?, ?, ?, ?)",
+                (token, name, raw_prefix, next_revision, next_revision - 1))
+        return token
+
+    def _feed_subscription(self, state, token):
+        if not isinstance(token, str) or not token:
+            raise ValueError("invalid change-feed token")
+        row = state.execute(
+            "SELECT name, prefix, start_rev, last_ack FROM feed_subs "
+            "WHERE token = ?", (token,)).fetchone()
+        if row is None:
+            raise ValueError("unknown or closed change-feed token")
+        return row
+
+    def read_change_feed(self, token, limit):
+        self._require_managed()
+        self._check_page_limit(limit)
+        with self._state_connect() as state:
+            self._require_feed(state)
+            _, _, _, last_ack = self._feed_subscription(state, token)
+            # Distinct matching revisions page directly via the (token, rev)
+            # index; commits with no matching key do not consume the limit.
+            revisions = [row[0] for row in state.execute(
+                "SELECT DISTINCT rev FROM feed_pending "
+                "WHERE token = ? AND rev > ? ORDER BY rev LIMIT ?",
+                (token, last_ack, limit)).fetchall()]
+            page = []
+            for revision in revisions:
+                updates = dict(state.execute(
+                    "SELECT e.key, e.value FROM feed_entries e "
+                    "JOIN feed_pending p ON p.rev = e.rev AND p.key = e.key "
+                    "WHERE p.token = ? AND p.rev = ? ORDER BY e.key",
+                    (token, revision)).fetchall())
+                page.append((revision, updates))
+        return page
+
+    def ack_change_feed(self, token, revision):
+        self._require_managed()
+        if isinstance(revision, bool) or not isinstance(revision, int) \
+                or revision < 0:
+            raise ValueError("revision must be a non-negative int")
+        with self._state_connect() as state:
+            feed = self._require_feed(state)
+            _, _, start_rev, last_ack = self._feed_subscription(state, token)
+            # Retrying the subscription's last successful ack is a no-op.
+            if revision == last_ack:
+                return None
+            earliest = state.execute(
+                "SELECT MIN(rev) FROM feed_pending WHERE token = ?",
+                (token,)).fetchone()[0]
+            if earliest is None or revision != earliest:
+                raise ValueError(
+                    "revision is not the earliest unacknowledged matching "
+                    "commit for this subscription")
+            state.execute("BEGIN IMMEDIATE")
+            state.execute(
+                "DELETE FROM feed_pending WHERE token = ? AND rev = ?",
+                (token, revision))
+            state.execute(
+                "UPDATE feed_subs SET last_ack = ? WHERE token = ?",
+                (revision, token))
+            self._feed_gc(state, feed, [revision])
+            state.execute("COMMIT")
+        return None
+
+    def close_change_feed(self, token):
+        self._require_managed()
+        with self._state_connect() as state:
+            feed = self._require_feed(state)
+            self._feed_subscription(state, token)  # invalid/closed -> ValueError
+            state.execute("BEGIN IMMEDIATE")
+            # Closing may process every record this subscription still owes.
+            scope = [row[0] for row in state.execute(
+                "SELECT DISTINCT rev FROM feed_pending WHERE token = ?",
+                (token,)).fetchall()]
+            state.execute("DELETE FROM feed_pending WHERE token = ?", (token,))
+            state.execute("DELETE FROM feed_subs WHERE token = ?", (token,))
+            self._feed_gc(state, feed, scope)
+            state.execute("COMMIT")
+        return None
+
+    def change_feed_stats(self):
+        self._require_managed()
+        with self._state_connect() as state:
+            capacity, used = self._require_feed(state)
+            entries = state.execute(
+                "SELECT COUNT(*) FROM feed_entries").fetchone()[0]
+        return {"used_bytes": used, "capacity_bytes": capacity,
+                "entries": entries}
 
     # ------------------------------------------------------------ object pool
 

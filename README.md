@@ -308,6 +308,64 @@ with TemporaryDirectory() as directory:
 
 完整叙事版（健康/故障对照、状态库拒绝提交、换片离线、双成员故障与占用核算）见 `stripe_demo.py`。
 
+## 带容量约束的前缀变更订阅（change feed）
+
+受管盘组可以为待交付的变更开启一份保留容量：发布方给每次成功提交中每个键的新值计 `1 + len(key.encode("utf-8")) + len(value)` 字节（空值也有开销），只保留仍有具名订阅或在组镜像需要的 `(revision, key)` 载荷；同一提交内一个键即使被多个订阅或镜像需要也只存一份、只计一次。接入方按 UTF-8 原始字节前缀订阅，离线处理后重开仍能读到未确认的整批相关更新，确认后空间立即释放。未启用本功能的实例行为与原来完全一致，普通 `put`/`put_batch`、摘盘、条带保护与对象池的接口语义不变。
+
+- `enable_change_feed(capacity_bytes)`：在受管实例上启用，容量为 1–16,777,216 的整数（不接受布尔值），返回 `None`。第一次启用前必须先关闭仍占名额的旧镜像，启用后可再正常打开镜像。相同容量重复启用无副作用，更换容量抛 `ValueError`。已有盘组可原地启用，原键值、配置身份和下一提交号保留；启用前的提交不再交付、不占额度，也不会作为持久历史载荷留在 `commits` 表中。
+- `open_change_feed(name, prefix)`：登记具名订阅并返回不透明 token。`name` 为 1–64 个 UTF-8 字节的非空字符串，`prefix` 为至多 256 个 UTF-8 字节的字符串，按原始 UTF-8 前缀匹配，空前缀匹配全部键。同组至多 8 个同时有效的订阅；同名同前缀重试返回原 token 并保留全部确认进度，同名换前缀抛 `ValueError`。新订阅只接收登记之后的成功提交，即使别的订阅仍保留更旧的匹配更新。
+- `read_change_feed(token, limit)`：从该订阅最早未确认的匹配提交起，按提交号递增返回 `[(revision, updates), ...]`，`limit` 为 1–64 的整数（不接受布尔值）。每条 `updates` 是该次提交中匹配前缀的全部键值，可跨分片但只出现在同一条记录；预期键、无匹配提交和失败提交不交付，无匹配提交不占 `limit`。读取不确认，未确认内容可重复读取，且只读状态库、不需要访问原分片。
+- `ack_change_feed(token, revision)`：确认该订阅最早尚未确认的匹配提交，返回 `None`。`revision` 为非负整数（不接受布尔值）。重试该订阅最后一次成功确认无副作用；不能越过仍待确认的匹配提交，也不能确认只属于其他订阅的提交，提交号有缺口时可直接确认下一条匹配提交。
+- `close_change_feed(token)`：关闭订阅、撤销其尚有的交付要求并释放名额，返回 `None`。旧 token 立即失效；重新登记同名订阅得到新 token 和新的起点。
+- `change_feed_stats()`：返回 `{"used_bytes", "capacity_bytes", "entries"}`，其中 `entries` 是实际保留的不同 `(revision, key)` 数量。
+
+容量与发布：写入通过原有的参数、预期与业务上限检查后，才按“若本次成功结束”的精确需求计算保留量——包括同一提交会使其过量的未封存镜像（它的交付要求随之撤销、占用释放），但已封存镜像的要求不能被过量规则撤销。结果超过容量时抛 `ChangeFeedFull`（从 `shard_map.py` 导出）并拒绝整次写入；容量拒绝、预期冲突与 SQLite 写入失败都不改变业务字节、提交号、待投递记录、镜像资格或摘盘/条带状态。没有任何交付要求的变更即时释放，不会留在 `commits` 或其他存储里。镜像仍按原契约接收全组增量（含不匹配任何订阅的键）；`close_mirror` 只释放该镜像自己的要求，订阅欠的载荷继续保留。分页、确认与发布都只走有界索引查询，受影响范围限于本次提交的键或相关订阅/镜像，不逐条扫描他人的待确认历史。静态实例、未启用实例、非法参数、无效或已关闭 token、非法确认均抛 `ValueError`。
+
+### 订阅读取/确认与容量拒绝示例（临时库可运行）
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from shard_map import ShardMap, ChangeFeedFull, initialize_node
+
+with TemporaryDirectory() as directory:
+    root = Path(directory)
+    nodes = {name: root / f"{name}.db" for name in ("east", "west")}
+    for name, path in nodes.items():
+        initialize_node(path, name)
+    publisher = ShardMap(nodes, state_path=root / "state.db")
+    publisher.enable_change_feed(26)          # 全组保留容量 26 字节
+
+    # 两个接入方按前缀登记：wide 收 cfg/ 全部，narrow 只收 cfg/a
+    wide = publisher.open_change_feed("wide", "cfg/")
+    narrow = publisher.open_change_feed("narrow", "cfg/a")
+    mirror, _ = publisher.begin_mirror(1)     # 运维侧仍可保留全组镜像
+    publisher.put_batch({}, {"cfg/a": b"AAA", "cfg/b": b"BB", "misc": b"x"})
+    publisher.seal_mirror(mirror)             # 封存后镜像必须完整保留提交 0
+
+    # 接入方离线重开后，从状态库分页读取自己负责的前缀，读取不需要原分片
+    subscriber = ShardMap(nodes, state_path=root / "state.db")
+    while True:
+        page = subscriber.read_change_feed(wide, 64)
+        if not page:
+            break
+        for revision, updates in page:
+            for key, value in updates.items():
+                ...  # 接入方处理这批匹配前缀的更新
+            subscriber.ack_change_feed(wide, revision)  # 处理完逐提交确认
+
+    # 发布方处理容量拒绝：封存镜像与 narrow 仍需要旧载荷，整次写入被拒且业务
+    # 数据不改动；镜像交接完成后 close_mirror 释放其要求，重试同一调用即可成功
+    try:
+        publisher.put_batch({}, {"cfg/c": b"CCCCCCCC"})  # 需再留 14 字节
+    except ChangeFeedFull:
+        publisher.close_mirror(mirror)
+        publisher.put_batch({}, {"cfg/c": b"CCCCCCCC"})
+    print(publisher.change_feed_stats())
+```
+
+完整叙事版（wide 确认如何改变同一次发布的成败与用量、封存/未封存镜像实际交付的键、冲突与拒写后重开续读）见 `change_feed_demo.py`。
+
 Python 3.9+，仅标准库，无需安装依赖。
 
 ```sh
@@ -318,6 +376,7 @@ python3 mirror_demo.py
 python3 object_demo.py
 python3 install_demo.py
 python3 stripe_demo.py
+python3 change_feed_demo.py
 ```
 
 演示通过新实例读到 `release-6`，移走该键的归属分片后明确报 `ShardUnavailable`。
